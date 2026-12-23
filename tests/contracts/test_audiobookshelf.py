@@ -293,7 +293,8 @@ async def test_library_items_that_cannot_be_read_are_kept_for_review(
         assert finished.message == "Synced 1 Audiobookshelf libraries. 3 items in Library review"
         assert finished.payload["review"] == {
             "total": 3,
-            "needs_matching": 1,
+            # Each item in one tab: an unreadable one is not also in Needs matching.
+            "needs_matching": 0,
             "read_issues": 3,
             "details": 0,
         }
@@ -324,12 +325,13 @@ async def test_library_items_that_cannot_be_read_are_kept_for_review(
     assert unread["reasons"] == ["Unlisted media file"]
     assert unread["open_url"] == "https://books.test/abs/item/four"
     matching = (await client.get("/api/library/review?kind=needs-matching")).json()
-    assert [row["asset"]["title"] for row in matching["items"]] == ["Untagged Folder"]
+    assert matching["items"] == []  # "Untagged Folder" has no readable title: Couldn't read fully
     assert (await client.get("/api/library/review?q=untagged")).json()["total"] == 1
     summary = (await client.get("/api/library/review/summary")).json()
     assert {key: summary[key] for key in ("total", "needs_matching", "read_issues")} == {
         "total": 3,
-        "needs_matching": 1,
+        # Each item in one tab: an unreadable one is not also in Needs matching.
+        "needs_matching": 0,
         "read_issues": 3,
     }
     assert {row["reason"]: row["count"] for row in summary["reasons"]} == {
@@ -375,10 +377,11 @@ async def test_a_year_that_becomes_readable_keeps_the_match(client, admin, datab
     await sync(client, connection, fixture, "unreadable-year")
     before = (await client.get("/api/library/assets")).json()["items"][0]
     assert before["read_issues"] == ["year"] and before["match_status"] == "matched"
-    # A matched item missing only a detail stays out of the queue, under Details.
-    assert (await client.get("/api/library/review")).json()["total"] == 0
+    # A matched item missing only a detail is in one tab, Missing details, and in All.
+    assert (await client.get("/api/library/review")).json()["total"] == 1
+    assert (await client.get("/api/library/review?kind=needs-matching")).json()["total"] == 0
     summary = (await client.get("/api/library/review/summary")).json()
-    assert (summary["total"], summary["details"]) == (0, 1)
+    assert (summary["total"], summary["details"]) == (1, 1)
     assert summary["reasons"] == [{"reason": "year", "count": 1}]
     (detail,) = (await client.get("/api/library/review?kind=details")).json()["items"]
     assert detail["issue_values"] == {"year": "15/10/2021"}

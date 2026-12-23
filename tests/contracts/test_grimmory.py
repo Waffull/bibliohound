@@ -577,7 +577,8 @@ async def test_grimmory_books_with_bad_metadata_are_kept_for_review(
     assert finished.message == "Synced 2 Grimmory libraries. 3 items in Library review"
     assert finished.payload["review"] == {
         "total": 3,
-        "needs_matching": 1,
+        # Each item in one tab: an unreadable one is not also in Needs matching.
+        "needs_matching": 0,
         "read_issues": 3,
         "details": 0,
     }
@@ -600,7 +601,8 @@ async def test_grimmory_books_with_bad_metadata_are_kept_for_review(
     broken["primaryFile"] = file("/books/6/story.epub")
     await sync("grimmory-repaired")
     summary = (await client.get("/api/library/review/summary")).json()
-    assert summary["total"] == 1 and summary["needs_matching"] == 1
+    # The book without a title is still unreadable, so it is in that tab only.
+    assert (summary["total"], summary["read_issues"], summary["needs_matching"]) == (1, 1, 0)
     assert "6" in by_book((await client.get("/api/library/assets")).json())
 
 
