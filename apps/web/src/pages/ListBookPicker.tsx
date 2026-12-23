@@ -3,6 +3,7 @@ import InfiniteScroll from "../components/InfiniteScroll";
 import { useEffect, useState } from "react";
 import { api, result } from "../api/client";
 import { Loading, Notice } from "../components";
+import { requestNames } from "../statusNames";
 
 export default function ListBookPicker({
   listId,
@@ -128,7 +129,8 @@ export default function ListBookPicker({
                   )
                 }
               />
-              {work.title} {work.availability.owned ? "· In library" : ""}
+              {work.title}{" "}
+              {work.availability.owned ? `· ${requestNames.library}` : ""}
             </label>
           ))}
           {!books.data.items.length && <p>No matching books in this list.</p>}

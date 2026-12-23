@@ -1,15 +1,18 @@
 import logging
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException
 
 from app.api import (
     acquisition_preferences,
@@ -73,9 +76,11 @@ from app.api import (
     source_artifacts,
     sources,
 )
+from app.brand import NAME, AppResponse, current_names
 from app.config import get_settings
 from app.db.session import get_engine, session_factory
 from app.diagnostics import auth_configuration
+from app.jobs.health import stalled_pool
 from app.jobs.queue import get_queue
 from app.recovery import active_restore, restore_pending, runtime_lease
 
@@ -109,9 +114,20 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Dewarr", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(
+        title=NAME,
+        version=version("dewarr"),
+        lifespan=lifespan,
+        default_response_class=AppResponse,
+    )
     app.include_router(application_release.router, prefix="/api")
     app.include_router(notifications.router, prefix="/api")
+
+    @app.exception_handler(HTTPException)
+    async def refused(request: Request, exception: HTTPException):
+        # A refusal can quote a stored message.
+        exception.detail = current_names(exception.detail, "detail")
+        return await http_exception_handler(request, exception)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exception: RequestValidationError):
@@ -120,6 +136,14 @@ def create_app() -> FastAPI:
             {key: error[key] for key in ("loc", "msg", "type")} for error in exception.errors()
         ]
         return JSONResponse({"detail": errors}, 422)
+
+    from app.importing.automatic import HoldNotRecheckable
+
+    @app.exception_handler(HoldNotRecheckable)
+    async def hold_not_recheckable(request: Request, exception: HoldNotRecheckable):
+        # Fork (2026-12-12): worker code raises this domain error, never
+        # HTTPException; a manual Recheck still gets the failed check's own answer.
+        return AppResponse({"detail": exception.detail}, exception.status_code)
 
     @app.middleware("http")
     async def response_headers(request: Request, call_next):
@@ -154,6 +178,21 @@ def create_app() -> FastAPI:
                         "SELECT to_regclass('public.operations') IS NOT NULL "
                         "AND to_regclass('book_queue.procrastinate_jobs') IS NOT NULL"
                     )
+                )
+                # Recovery mode runs no normal workers by design, so jobs may wait there.
+                stalled = (
+                    await stalled_pool(connection)
+                    if ready and not get_settings().recovery_mode
+                    else None
+                )
+            if ready and stalled:
+                return JSONResponse(
+                    {
+                        "status": "unavailable",
+                        "action": f"Background worker pool {stalled} is not processing jobs; "
+                        "restart BiblioHound",
+                    },
+                    503,
                 )
             if ready:
                 return {"status": "ready"}

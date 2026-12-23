@@ -311,6 +311,20 @@ async def test_reviewed_pack_imports_books_independently_and_preserves_seeded_fi
     await get_queue().run_worker_async(
         wait=False, concurrency=1, listen_notify=False, install_signal_handlers=False
     )
+    if not delayed_scan:
+        # T42: one library scan after a batch; the books before the last one are confirmed
+        # by their own next check.
+        async with database() as db:
+            waiting = list(
+                await db.scalars(
+                    select(ImportEntry.operation_id).where(ImportEntry.state == "awaiting-library")
+                )
+            )
+        for operation_id in waiting:
+            await execution.execute(operation_id)
+        await get_queue().run_worker_async(
+            wait=False, concurrency=1, listen_notify=False, install_signal_handlers=False
+        )
     async with database() as db:
         automatic = await db.scalar(select(AutomaticImport))
         if swapped_review:
@@ -325,7 +339,9 @@ async def test_reviewed_pack_imports_books_independently_and_preserves_seeded_fi
             automatic.message if automatic else "no import"
         )
         entries = list(await db.scalars(select(ImportEntry)))
-        assert len(entries) == (1 if already_owned or ambiguous_first else 2), automatic.evidence
+        # T15-6 (2026-12-16): a second copy of the first book's edition
+        # (ambiguous_first) no longer holds it; one copy is imported, the other skipped.
+        assert len(entries) == (1 if already_owned else 2), automatic.evidence
         if reviewed_tags:
             imported_versions = list(
                 await db.scalars(
@@ -337,18 +353,21 @@ async def test_reviewed_pack_imports_books_independently_and_preserves_seeded_fi
             assert all(not v.identifiers for v in imported_versions)
             first["version"], second["version"] = by_work[first["work"]], by_work[second["work"]]
         expected_versions = (
-            {second["version"]}
-            if already_owned or ambiguous_first
-            else {first["version"], second["version"]}
+            {second["version"]} if already_owned else {first["version"], second["version"]}
         )
         assert {entry.version_id for entry in entries} == expected_versions
-        assert bool(automatic.evidence["skipped_groups"]) is already_owned
+        assert bool(automatic.evidence["skipped_groups"]) is (already_owned or ambiguous_first)
+        if ambiguous_first:
+            assert any(
+                "Another copy of this book" in item["reason"]
+                for item in automatic.evidence["skipped_groups"]
+            ), automatic.evidence
         assert bool(automatic.evidence["held_groups"]) is not selected_files
         states = {entry.version_id: entry.state for entry in entries}
         assert states[second["version"]] == ("awaiting-library" if delayed_scan else "confirmed"), (
             states
         )
-        if not already_owned and not ambiguous_first:
+        if not already_owned:
             assert states[first["version"]] == (
                 "awaiting-library" if delayed_scan else "confirmed"
             ), states
@@ -366,68 +385,14 @@ async def test_reviewed_pack_imports_books_independently_and_preserves_seeded_fi
             wait=False, concurrency=1, listen_notify=False, install_signal_handlers=False
         )
     if ambiguous_first:
-        pending = await client.get("/api/requests/" + selections[0]["intent_id"])
-        assert pending.status_code == 200, pending.text
-        target = pending.json()["targets"][0]
-        assert target["needs_review"] and target["import_state"] == "held", target
-        assert target["inspection_id"], target
+        # Neither request waits for review: the plain-named copy (book.epub) is imported.
         review_queue = await client.get("/api/requests?status=review")
         assert review_queue.status_code == 200, review_queue.text
-        assert selections[0]["intent_id"] in {r["id"] for r in review_queue.json()["items"]}
-        assert selections[1]["intent_id"] not in {r["id"] for r in review_queue.json()["items"]}
-        counts = await client.get("/api/requests/counts")
-        assert counts.status_code == 200 and counts.json()["review"] == 1, counts.text
-        current = (await client.get(f"/api/acquisition/downloads/{started.json()['id']}")).json()
-        first_member = next(
-            m for m in current["members"] if m["selection_id"] == selections[0]["id"]
-        )
-        assert not first_member["fulfillment"] and first_member["target_state"] == "wanted"
-        assert len(list(route["target"].rglob("*.epub"))) == 1
-        second_inode = next(route["target"].rglob("*.epub")).stat().st_ino
-        inspection_url = f"/api/organization/inspections/{current['inspection_id']}"
-        inspection = (await client.get(inspection_url)).json()
-        grouping = (await client.get(inspection_url + "/grouping")).json()
-        group = next(
-            g
-            for g in grouping["content"]["groups"]
-            if any(f["path"] == "book.epub" for f in g["files"])
-        )
-        settings = (await client.get("/api/organization/settings")).json()
-        plan = await client.post(
-            inspection_url + "/plans",
-            json={
-                "inspection_revision": inspection["snapshot"]["revision"],
-                "grouping_revision": grouping["revision"],
-                "profile_revision": settings["revision"],
-                "selections": [
-                    {
-                        "group_key": group["key"],
-                        "work_id": str(first["work"]),
-                        "version_id": str(first["version"]),
-                        "full_content": True,
-                    }
-                ],
-            },
-        )
-        assert plan.status_code == 201, plan.text
-        repaired = await client.post(
-            f"/api/organization/plans/{plan.json()['id']}/imports",
-            headers={"Idempotency-Key": "repair-only-ambiguous-child"},
-            json={
-                "plan_revision": plan.json()["revision"],
-                "destinations": {
-                    "ebook": {
-                        "id": route["destination"]["id"],
-                        "revision": route["destination"]["revision"],
-                    }
-                },
-            },
-        )
-        assert repaired.status_code == 202, repaired.text
-        await get_queue().run_worker_async(
-            wait=False, concurrency=1, listen_notify=False, install_signal_handlers=False
-        )
-        assert second_inode in {path.stat().st_ino for path in route["target"].rglob("*.epub")}
+        assert not {s["intent_id"] for s in selections} & {
+            r["id"] for r in review_queue.json()["items"]
+        }
+        book = (pack / "book.epub").stat().st_ino
+        assert book in {path.stat().st_ino for path in route["target"].rglob("*.epub")}
     current = (await client.get(f"/api/acquisition/downloads/{started.json()['id']}")).json()
     assert all(
         m["fulfillment"] and m["fulfillment"]["available_now"] for m in current["members"]

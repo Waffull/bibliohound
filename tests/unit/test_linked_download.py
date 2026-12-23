@@ -204,17 +204,47 @@ def test_audiobookbay_credit_and_leading_file_title_can_link_the_download():
     ("release_title", "file_title"),
     [
         ("Lantern - Writer, Reader", "Lantern: A Study Guide"),
-        ("Lantern - Writer, Reader", "Lantern: Another Story"),
-        ("Another Book - Writer, Reader", "Lantern"),
-        ("North Sea 4 - Writer, Reader", "Lantern: North Sea, Book 5"),
+        ("Lantern - Writer, Reader", "Lantern: The Graphic Novel"),
+        ("Lantern - Writer, Reader", "Lantern: Another Story 2"),
     ],
 )
 def test_abb_link_keeps_conflicting_content_held(release_title, file_title):
+    # Item 11 (fork, 2026-12-11): a plain descriptive subtitle such as "Another Story"
+    # now names the same book (see test_descriptive_subtitle_after_full_title_agrees);
+    # content words and numbers in the subtitle still hold.
     work = SimpleNamespace(title="Lantern", authors=["Writer"], language="en", metadata_fields={})
     assert not agrees_with_request(
         work,
         {"source": "audiobookbay", "title": release_title, "authors": []},
         MatchEvidence(titles=[file_title], authors=[["writer"]]),
+        series=[{"name": "North Sea", "position": "5"}],
+    )
+
+
+def test_descriptive_subtitle_after_full_title_agrees():
+    work = SimpleNamespace(title="Lantern", authors=["Writer"], language="en", metadata_fields={})
+    assert agrees_with_request(
+        work,
+        {"source": "audiobookbay", "title": "Lantern - Writer, Reader", "authors": []},
+        MatchEvidence(titles=["Lantern: Another Story"], authors=[["writer"]]),
+        series=[{"name": "North Sea", "position": "5"}],
+    )
+
+
+def test_full_file_title_and_author_decide_over_a_mislabelled_release():
+    # 0.9.3 (2026-12-09): a file whose own tags name the requested book in full
+    # imports; the release label was checked when the release was chosen.
+    work = SimpleNamespace(title="Lantern", authors=["Writer"], language="en", metadata_fields={})
+    assert agrees_with_request(
+        work,
+        {"source": "audiobookbay", "title": "Another Book - Writer, Reader", "authors": []},
+        MatchEvidence(titles=["Lantern"], authors=[["writer"]]),
+    )
+    # The file's series note agrees with the catalog (book 5); the release label does not.
+    assert agrees_with_request(
+        work,
+        {"source": "audiobookbay", "title": "North Sea 4 - Writer, Reader", "authors": []},
+        MatchEvidence(titles=["Lantern: North Sea, Book 5"], authors=[["writer"]]),
         series=[{"name": "North Sea", "position": "5"}],
     )
 

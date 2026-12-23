@@ -31,6 +31,7 @@ from app.db.session import session_factory
 from app.domain import download_memberships, release_blocklist
 from app.domain.operations import transaction_lock
 from app.jobs.queue import enqueue
+from app.status_names import status_name
 
 KIND = "acquisition.recover-download"
 OPEN = {"queued", "searching", "selecting"}
@@ -134,14 +135,14 @@ def observe(health, state, policy, now):
     return health, None
 
 
-async def event(db, row, name):
+async def event(db, row, name, *, notify=True):
     selection = await db.get(AcquisitionSelection, row.selection_id)
     event_type = {
         "stalled": "download.stalled",
         "retried": "download.retried",
         "gave-up": "download.gave_up",
     }.get(name)
-    if event_type:
+    if event_type and notify:
         try:
             from app.notifications.events import record_event
         except ModuleNotFoundError as error:
@@ -160,7 +161,7 @@ async def event(db, row, name):
                 title={
                     "stalled": "Download stalled",
                     "retried": "Replacement queued",
-                    "gave-up": "Download needs attention",
+                    "gave-up": status_name("stuck"),
                 }[name],
                 message=row.message,
                 path="/requests#downloads",
@@ -239,7 +240,59 @@ async def hold(db, row, message):
     selection = await db.get(AcquisitionSelection, row.selection_id)
     target = await db.get(AcquisitionTarget, selection.target_id)
     target.state, target.message = "paused", row.message
-    await event(db, row, "gave-up")
+    # A recovery the re-search reopened that again finds nothing is recorded quietly:
+    # its owner was told the first time, and a notice every 20 hours is noise.
+    await event(db, row, "gave-up", notify=not (row.evidence or {}).get("research_reopened"))
+
+
+# Darkwar Saga (2026-12-17): a replacement search that found nothing to download.
+# Only these holds are reopened by the hourly re-search; holds that need access, approval
+# or settings stay paused for an administrator.
+EMPTY_SEARCH = ("No release qualified for automatic download", "No releases were found")
+REOPENED = "acquisition.download.research-reopened"
+GAVE_UP = "acquisition.download.gave-up"
+
+
+def empty_search(row) -> bool:
+    return row.state == "held" and (row.message or "").startswith(EMPTY_SEARCH)
+
+
+async def last_tried(db, recovery_ids) -> dict:
+    """When each recovery last gave up or was reopened (its audit events)."""
+    if not recovery_ids:
+        return {}
+    rows = await db.execute(
+        select(AuditEvent.entity_id, func.max(AuditEvent.created_at))
+        .where(AuditEvent.entity_id.in_(recovery_ids), AuditEvent.action.in_([GAVE_UP, REOPENED]))
+        .group_by(AuditEvent.entity_id)
+    )
+    return dict(rows.all())
+
+
+async def reopen(db, row, now):
+    """Search for a replacement again, with the original constraints and blocklist."""
+    count = int((row.evidence or {}).get("research_reopened") or 0) + 1
+    row.state = "queued"
+    row.message = "Searching again for a replacement (automatic re-search)"
+    row.replacement_id = row.search_id = None
+    # saved_exhausted: run() starts a fresh search instead of reusing the saved one.
+    row.evidence = {
+        **(row.evidence or {}),
+        "fresh_search": False,
+        "saved_exhausted": True,
+        "research_reopened": count,
+        "research_reopened_at": now.isoformat(),
+    }
+    selection = await db.get(AcquisitionSelection, row.selection_id)
+    db.add(
+        AuditEvent(
+            actor_id=selection.owner_id,
+            action=REOPENED,
+            entity_id=row.id,
+            detail={"recovery_id": str(row.id), "work_id": selection.frozen["work_id"]},
+        )
+    )
+    row.job_id = await enqueue(db, KIND, recovery_id=str(row.id))
 
 
 async def history(db, selection):
@@ -390,7 +443,13 @@ async def run(identifier):
                         book_sources.SearchInput(
                             request_id=intent.id, medium=root.frozen["requirements"]["medium"]
                         ),
-                        f"recovery-search:{row.id}",
+                        # A re-search reopen (Darkwar rule) is a new search, not the old one.
+                        f"recovery-search:{row.id}"
+                        + (
+                            f":{row.evidence['research_reopened']}"
+                            if row.evidence.get("research_reopened")
+                            else ""
+                        ),
                     )
                     row.search_id, row.state = search.id, "searching"
                     row.evidence = {**row.evidence, "fresh_search": True}
@@ -573,10 +632,18 @@ async def reject_inspected(attempt_id):
         )
 
 
-def replacement_folders(plan, selections):
-    """Give each replacement publication its own deterministic, non-overwriting folder."""
-    from app.importing.naming import component
+def replacement_folders(plan, selections, roots=None):
+    """Give each replacement publication its own non-overwriting folder.
 
+    T42: the folder keeps the naming pattern and adds " (2)",
+    " (3)", … (first name not in this plan and not on disk); it showed an internal id.
+    ``roots``: medium -> the library folder on this machine, to see existing copies."""
+    import os
+    from pathlib import Path
+
+    from app.importing.naming import collision_key, numbered_folder
+
+    taken = {collision_key(item.folder) for item in plan.items if item.folder}
     for item in plan.items:
         selection = next(
             (
@@ -591,9 +658,18 @@ def replacement_folders(plan, selections):
         if selection is None or not item.folder or item.state != "ready":
             continue
         original = item.folder
-        parent, _, leaf = original.rpartition("/")
-        leaf = component(leaf, 110) + " [replacement " + selection.id.hex + "]"
-        item.folder = (parent + "/" if parent else "") + leaf
+        root = (roots or {}).get(item.medium)
+
+        def on_disk(candidate, root=root):
+            # A plan folder starts with its media part; the library folder holds the rest.
+            relative = candidate.split("/", 1)[1] if "/" in candidate else candidate
+            return bool(root) and os.path.lexists(Path(root) / relative)
+
+        try:
+            item.folder = numbered_folder(original, taken, on_disk)
+        except ValueError as error:
+            raise HTTPException(409, "Replacement library folder name needs review") from error
+        taken.add(collision_key(item.folder))
         if len(item.folder.encode()) > 1000:
             raise HTTPException(409, "Replacement library path exceeds the supported length")
         for file in item.files:

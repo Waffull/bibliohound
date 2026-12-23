@@ -1,6 +1,7 @@
 import { BookOpen, Headphones } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { Work } from "../api/client";
+import { copyNames, requestNames } from "../statusNames";
 
 export default function LibraryFormatBadges({ work }: { work: Work }) {
   return (
@@ -19,10 +20,10 @@ export default function LibraryFormatBadges({ work }: { work: Work }) {
           <span
             className="status owned"
             key={medium}
-            title={`${count} ${name.toLowerCase()} ${count === 1 ? "version" : "versions"} in your library`}
+            title={`${count} ${name.toLowerCase()} ${count === 1 ? "version" : "versions"} ${requestNames.library.toLowerCase()}`}
           >
             <Icon size={15} aria-hidden="true" /> {name}
-            {stale && <small>Last known</small>}
+            {stale && <small>{copyNames["last-known"]}</small>}
             {count > 1 && (
               <Link
                 className="version-count"

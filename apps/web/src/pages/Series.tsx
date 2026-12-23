@@ -23,6 +23,7 @@ import SeriesScopeReview from "./SeriesScopeReview";
 import FollowCatalog from "../components/FollowCatalog";
 import FollowRelease from "../components/FollowRelease";
 import { randomUUID } from "../randomUUID";
+import { bookNames, requestNames } from "../statusNames";
 
 function missingWorkIds(
   items: {
@@ -361,7 +362,8 @@ function SeriesContent({
           {data.fetched_at &&
             (tab === "requests" || tab === "lists" ? (
               <p className="series-compact-summary">
-                {data.books} main books · {data.owned} in your library
+                {data.books} main books · {data.owned}{" "}
+                {requestNames.library.toLowerCase()}
               </p>
             ) : (
               <>
@@ -371,7 +373,7 @@ function SeriesContent({
                     <dd>{data.books}</dd>
                   </div>
                   <div>
-                    <dt>In your library</dt>
+                    <dt>{requestNames.library}</dt>
                     <dd>{data.owned}</dd>
                   </div>
                   <div>
@@ -388,7 +390,7 @@ function SeriesContent({
                     <div
                       className="series-ownership-track"
                       role="meter"
-                      aria-label="Series books in your library"
+                      aria-label={`Series books: ${requestNames.library}`}
                       aria-valuemin={0}
                       aria-valuemax={data.books}
                       aria-valuenow={Math.min(data.owned, data.books)}
@@ -400,7 +402,8 @@ function SeriesContent({
                       />
                     </div>
                     <span>
-                      {data.owned} of {data.books} books in your library
+                      {data.owned} of {data.books} books{" "}
+                      {requestNames.library.toLowerCase()}
                     </span>
                   </div>
                 )}
@@ -679,8 +682,8 @@ function SeriesContent({
                         </p>
                         <p className="series-format-status">
                           {entry.work.availability.owned
-                            ? "✓ In library"
-                            : "Not in your library"}
+                            ? `✓ ${requestNames.library}`
+                            : bookNames["not-in-library"]}
                           {entry.work.availability.ebook && (
                             <span>
                               <BookOpen size={14} aria-hidden="true" /> Ebook

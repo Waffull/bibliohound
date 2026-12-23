@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.db.models import ProviderBudget, ProviderCache
-from app.importing.covers import CoverError
+from app.importing.covers import CoverError, CoverMissing
 
 pytestmark = pytest.mark.integration
 URL = "https://i.gr-assets.com/books/123.jpg"
@@ -53,7 +53,8 @@ async def test_failed_cover_is_retried_not_saved(client, admin, database, monkey
 
     monkeypatch.setattr(cover_cache, "fetch_cover", fail)
     response = await client.get("/api/catalog/cover-image", params={"url": URL})
-    assert response.status_code == 404
+    # Item 13: never a 404 (CrowdSec counts those); a transient miss is not cached anywhere.
+    assert response.status_code == 204 and not response.content
     assert response.headers["cache-control"] == "no-store"
     async with database() as db:
         assert await db.scalar(select(func.count()).select_from(ProviderCache)) == 0
@@ -142,3 +143,48 @@ async def test_thumbnail_variants_share_original_and_keep_export_resolution(
     assert (
         await client.get("/api/catalog/cover-image", params={"url": URL, "size": 999})
     ).status_code == 422
+
+
+@pytest.mark.parametrize("size", [None, 320, 640])
+async def test_a_missing_cover_is_204_and_not_asked_for_again(
+    client, admin, database, monkeypatch, size
+):
+    """Item 13 (2026-12-16): a cover the service does not have answers 204, never 404,
+    and is remembered for a few minutes so a page of missing covers is one request each."""
+    from app.domain import cover_cache
+
+    calls = []
+
+    async def missing(url):
+        calls.append(url)
+        raise CoverMissing("The cover service has no image at this address")
+
+    monkeypatch.setattr(cover_cache, "fetch_cover", missing)
+    params = {"url": URL} | ({"size": size} if size else {})
+    for _ in range(3):
+        response = await client.get("/api/catalog/cover-image", params=params)
+        assert response.status_code == 204 and not response.content
+        assert response.headers["cache-control"] == "private, max-age=3600"
+    assert calls == [URL]
+    async with database() as db:
+        assert await db.scalar(select(func.count()).select_from(ProviderCache)) == 0
+
+
+async def test_browsing_a_page_of_missing_covers_sends_no_client_errors(client, admin, monkeypatch):
+    """A catalog page whose covers are all missing, as the web app requests them (thumbnail
+    1x and 2x, then the original) yields zero 4xx responses."""
+    from app.domain import cover_cache
+
+    async def missing(url):
+        raise CoverMissing("The cover service has no image at this address")
+
+    monkeypatch.setattr(cover_cache, "fetch_cover", missing)
+    statuses = []
+    for number in range(20):
+        url = f"https://covers.openlibrary.org/b/id/{number}-L.jpg"
+        for size in (320, 640, 1200):
+            response = await client.get(
+                "/api/catalog/cover-image", params={"url": url, "size": size}
+            )
+            statuses.append(response.status_code)
+    assert statuses and all(status == 204 for status in statuses), statuses

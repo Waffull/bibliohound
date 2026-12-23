@@ -15,7 +15,7 @@ import {
   chooseRoute,
   primaryDownloaderPreference,
   destinationPreference,
-  downloaderLabel,
+  ClientSummary,
 } from "./RouteFields";
 import { randomUUID } from "../randomUUID";
 
@@ -212,10 +212,9 @@ function PolicyEditor({
   const [profileId, setProfileId] = useState(
     policy?.configuration.profile.id || "",
   );
-  const [downloaderId, setDownloaderId] = useState(
-    (policy?.configuration.route_options || policy?.configuration)
-      ?.downloader_id || "",
-  );
+  // Item 10 (10-3): the client follows each release's type (Settings), never chosen
+  // here. An active policy keeps its saved route until it is previewed again.
+  const downloaderId = "";
   const [destinations, setDestinations] = useState<Record<string, string>>(() =>
     Object.fromEntries(
       Object.entries(
@@ -463,23 +462,16 @@ function PolicyEditor({
             )}
             {mode === "automatic" && (
               <>
-                <label>
-                  Downloader
-                  <select
-                    value={downloader?.id || ""}
-                    onChange={(e) => {
-                      setDownloaderId(e.target.value);
-                      changed();
-                    }}
-                  >
-                    <option value="">Choose a tested downloader</option>
-                    {downloaders.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {downloaderLabel(d)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <ClientSummary
+                  preferences={preferences}
+                  downloaders={downloaders}
+                />
+                {!downloader && (
+                  <p>
+                    No download client is ready. An administrator sets them up
+                    in Settings.
+                  </p>
+                )}
                 {media.map((m) => (
                   <label key={m}>
                     {m === "audio" ? "Audiobook" : "Ebook"} destination

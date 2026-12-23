@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { api, result } from "../api/client";
 import { Notice } from "../components";
 import { randomUUID } from "../randomUUID";
+import { requestNames } from "../statusNames";
 
 type Mode = "both" | "ebook" | "audio";
 export default function ListDownloads({
@@ -168,8 +169,8 @@ export default function ListDownloads({
       const summary = books.size
         ? [
             `${queued} queued`,
-            `${available} already available or requested`,
-            ...(held ? [`${held} need attention`] : []),
+            `${available} ${requestNames.library.toLowerCase()} or already requested`,
+            ...(held ? [`${held} not downloaded yet; see Requests`] : []),
             ...(failed ? [`${failed} failed`] : []),
           ].join(" · ")
         : "This list has no books yet.";

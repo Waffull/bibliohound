@@ -31,6 +31,7 @@ from app.domain.acquisition import RequestReason, RequestSpec
 from app.domain.list_requests import owner_context
 from app.domain.work_graph import acquisition_lock, canonical_work
 from app.jobs.queue import enqueue
+from app.status_names import status_name
 
 KIND = "lists.acquire"
 
@@ -210,7 +211,11 @@ async def advance_target(db, user, policy, book, target, progress, now, *, serie
                 op.job_id = await enqueue(db, "acquisition.download", attempt_id=str(attempt.id))
                 progress["policy_revision"] = policy.revision
             elif attempt and attempt.state == "held":
-                return "held", "This download needs attention in Activity", None
+                return (
+                    "held",
+                    f"This download is held; see {status_name('stuck')} in Requests",
+                    None,
+                )
         progress.pop("resume_attempt", None)
         return (
             "pending",
@@ -255,6 +260,13 @@ async def advance_target(db, user, policy, book, target, progress, now, *, serie
         else:
             await backoff_or_alternate(db, user, spec, book, target, progress, medium, now)
             return "wanted", operation.message, datetime.fromisoformat(progress["next_at"])
+    if not (series_authority or {}).get("pack_origin"):
+        from app.domain.duplicate_books import covered_slots
+        from app.domain.quick_add import COVERED
+
+        intent = await db.get(AcquisitionIntent, book.intent_id)
+        if target.slot in await covered_slots(db, intent):
+            return "pending", COVERED, next_tick(now)
     if progress.get("search_id"):
         search = await db.get(Operation, UUID(progress["search_id"]))
         if datetime.fromisoformat(search.payload["expires_at"]) <= now:

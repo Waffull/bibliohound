@@ -9,6 +9,7 @@ import { useEffect, useRef } from "react";
 import { Check, Plus } from "lucide-react";
 import { api, ApiError, result } from "../api/client";
 import type { components } from "../api/schema";
+import { problemNames } from "../statusNames";
 
 export type CatalogFollow = components["schemas"]["CatalogFollowView"];
 export const followDefaults: components["schemas"]["FollowFilters"] = {
@@ -81,7 +82,9 @@ export default function FollowCatalog({
           aria-label={"Manage following " + name}
         >
           <Check size={14} aria-hidden="true" /> Following
-          {!existing.subscription.enabled ? " · Updates paused" : ""}
+          {!existing.subscription.enabled
+            ? ` · ${problemNames["updates-paused"]}`
+            : ""}
         </Link>
       ) : (
         <button

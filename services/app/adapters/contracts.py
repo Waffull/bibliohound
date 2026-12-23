@@ -28,6 +28,21 @@ class AdapterError(Exception):
         self.proxy_retryable = False
 
 
+def transport_failure(error: BaseException, name: str) -> AdapterError:
+    """Classify a failed read-only client request (#80).
+
+    A timeout or a dropped connection is temporary and is checked again later. Only a
+    request that can never succeed as configured (bad scheme, redirects) is a route failure.
+    """
+    import httpx
+
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return AdapterError(FailureKind.TIMEOUT, f"{name} did not respond in time.")
+    if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return AdapterError(FailureKind.UNAVAILABLE, f"{name} could not be reached.")
+    return AdapterError(FailureKind.ROUTE, f"{name} could not be reached.")
+
+
 class MutationError(AdapterError):
     """Whether reconciliation is required before retrying an external write."""
 

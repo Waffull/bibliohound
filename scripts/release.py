@@ -155,18 +155,23 @@ def channel_tags(ref, release_version, source_sha, main_sha, git_tags):
         if tag.startswith("v") and VERSION.fullmatch(tag[1:])
     ]
     current = tuple(map(int, release_version[1:].split(".")))
-    return (
-        [release_version, "latest"]
-        if current >= max(stable, default=current)
-        else [release_version]
-    )
+    # Image tags carry no "v": 1.0.0, and 1.0, 1 and latest while nothing newer is released.
+    tags = [release_version[1:]]
+    if current >= max((v for v in stable if v[:2] == current[:2]), default=current):
+        tags.append(f"{current[0]}.{current[1]}")
+    if current >= max((v for v in stable if v[0] == current[0]), default=current):
+        tags.append(str(current[0]))
+    if current >= max(stable, default=current):
+        tags.append("latest")
+    return tags
 
 
 def promote(record, tags, run=command, read_manifest=inspect):
     source = record["image"] + "@" + record["digest"]
     verify_manifest(read_manifest(source), record["digest"])
-    if record["version"] in tags:
-        existing = read_manifest(record["image"] + ":" + record["version"], missing_ok=True)
+    exact = record["version"].removeprefix("v")
+    if exact in tags:
+        existing = read_manifest(record["image"] + ":" + exact, missing_ok=True)
         if existing and existing.get("digest") != record["digest"]:
             raise ValueError("A published version is immutable; choose a new release version")
     for tag in tags:

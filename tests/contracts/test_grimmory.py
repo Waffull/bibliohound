@@ -359,7 +359,7 @@ class GrimmoryFixture:
 async def test_login_pages_and_library_filter():
     fixture = GrimmoryFixture()
     async with fixture.client() as api:
-        api.page_size = 1
+        api.page_size = api.catalog_page_size = 1
         capabilities, _scope = await api.authorize()
         libraries = await api.libraries()
         first, total = await api.page("7", 0)
@@ -385,14 +385,44 @@ async def test_login_pages_and_library_filter():
     assert fixture.calls.count(("GET", "/api/v1/books/page")) == 3
 
 
-async def test_catalog_shift_holds_the_page():
+async def test_catalog_shift_holds_the_page(monkeypatch):
+    import app.adapters.grimmory as grimmory
+
+    monkeypatch.setattr(grimmory, "CATALOG_SETTLE_SECONDS", 0)
     fixture = GrimmoryFixture()
     fixture.shift_total = True
     async with fixture.client() as api:
-        api.page_size = 1
+        api.page_size = api.catalog_page_size = 1
         with pytest.raises(AdapterError) as error:
             await api.page("7", 0)
     assert error.value.kind == FailureKind.UNCERTAIN
+    # A library that keeps changing is read again a bounded number of times.
+    assert fixture.calls.count(("GET", "/api/v1/books/page")) == 2 * grimmory.CATALOG_WALKS
+
+
+async def test_catalog_read_again_once_the_library_settles(monkeypatch):
+    """T42: a book indexed during the read restarts it; the read
+    succeeds once the library stops changing (no "Library size changed during sync")."""
+    import app.adapters.grimmory as grimmory
+
+    monkeypatch.setattr(grimmory, "CATALOG_SETTLE_SECONDS", 0)
+    fixture = GrimmoryFixture()
+    fixture.shift_total = True
+    original = fixture.handle
+
+    def settle(request):
+        if (
+            request.url.path == "/api/v1/books/page"
+            and fixture.calls.count(("GET", "/api/v1/books/page")) >= 3
+        ):
+            fixture.shift_total = False
+        return original(request)
+
+    fixture.handle = settle
+    async with fixture.client() as api:
+        api.page_size = api.catalog_page_size = 1
+        rows, total = await api.page("7", 0)
+    assert total == 2 and rows
 
 
 async def test_library_validation_does_not_require_grimmory_path_listing(tmp_path):
@@ -544,7 +574,7 @@ async def test_grimmory_books_with_bad_metadata_are_kept_for_review(
     fixture.catalog += [untitled, broken]
     finished = await sync("grimmory-malformed")
     assert finished.status == "completed"
-    assert finished.message == "Synced 2 Grimmory libraries. 3 items need review"
+    assert finished.message == "Synced 2 Grimmory libraries. 3 items in Library review"
     assert finished.payload["review"] == {
         "total": 3,
         "needs_matching": 1,
@@ -552,7 +582,7 @@ async def test_grimmory_books_with_bad_metadata_are_kept_for_review(
         "details": 0,
     }
     assets = by_book((await client.get("/api/library/assets")).json())
-    # The earlier match survives an author list Dewarr can no longer read.
+    # The earlier match survives an author list BiblioHound can no longer read.
     assert assets["3"]["work_ids"] == before["3"]["work_ids"]
     assert assets["3"]["read_issues"] == ["authors"]
     assert assets["5"]["title"] == "Salt Roads"
@@ -621,7 +651,7 @@ async def test_metadata_permission_is_required_to_import(tmp_path):
 async def test_refresh_snapshot_downloads_the_catalog_once_for_every_library():
     fixture = GrimmoryFixture()
     async with fixture.client() as api:
-        api.page_size = 1
+        api.page_size = api.catalog_page_size = 1
         await api.page("7", 0)
         await api.page("9", 0)
         first = fixture.calls.count(("GET", "/api/v1/books/page"))
@@ -706,7 +736,7 @@ async def test_catalog_over_one_thousand_pages_still_downloads():
     fixture = GrimmoryFixture()
     fixture.catalog = [book(identifier) for identifier in range(1, 1002)]
     async with fixture.client() as api:
-        api.page_size = 1
+        api.page_size = api.catalog_page_size = 1
         _rows, total = await api.page("7", 0)
     assert total == 1001
     assert fixture.calls.count(("GET", "/api/v1/books/page")) == 1001
@@ -715,7 +745,8 @@ async def test_catalog_over_one_thousand_pages_still_downloads():
 async def test_private_child_staging_refuses_grimmory_watcher_before_writes(tmp_path):
     fixture = GrimmoryFixture(tmp_path.resolve())
     async with fixture.client() as adapter:
-        with pytest.raises(ValueError, match="watcher"):
+        # test.37: staging is never inside the library; BiblioHound moves it beside.
+        with pytest.raises(ValueError, match="staging folder is inside this Grimmory library"):
             await verify_backend(
                 adapter,
                 "7",
@@ -728,14 +759,16 @@ async def test_private_child_staging_refuses_grimmory_watcher_before_writes(tmp_
 
 
 @pytest.mark.parametrize("scan_permission", [True, False])
-async def test_grimmory_nested_staging_needs_disabled_watcher_and_scan(tmp_path, scan_permission):
+async def test_grimmory_nested_staging_is_refused_even_without_watcher(tmp_path, scan_permission):
+    """test.37: staging inside the library is refused whatever the watcher and scan
+    settings; BiblioHound moves it beside the library (``staging_repair``)."""
     fixture = GrimmoryFixture(tmp_path.resolve())
     fixture.watch = False
     fixture.admin = scan_permission
     fixture.manage = False
     async with fixture.client() as adapter:
-        if scan_permission:
-            result = await verify_backend(
+        with pytest.raises(ValueError, match="staging folder is inside this Grimmory library"):
+            await verify_backend(
                 adapter,
                 "7",
                 "/books",
@@ -743,18 +776,6 @@ async def test_grimmory_nested_staging_needs_disabled_watcher_and_scan(tmp_path,
                 "ebook",
                 staging_root=fixture.root / ".book-search-staging",
             )
-            assert result["configuration_validated"] and result["scan_capable"]
-            assert not result["watcher_enabled"]
-        else:
-            with pytest.raises(ValueError, match="scan"):
-                await verify_backend(
-                    adapter,
-                    "7",
-                    "/books",
-                    fixture.root,
-                    "ebook",
-                    staging_root=fixture.root / ".book-search-staging",
-                )
     assert not list(fixture.root.iterdir())
 
 

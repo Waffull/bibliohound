@@ -1,4 +1,4 @@
-# Contributing to Dewarr
+# Contributing to BiblioHound
 
 ## Project layout
 
@@ -135,7 +135,7 @@ Keep running the native development environment above on your workstation. When
 you want to test a batch of changes in your existing homelab stack, publish a dev
 image through the **Publish dev image** workflow. It builds one native architecture
 with Docker layer caching, checks startup, migrations, and the bundled UI against
-a disposable PostgreSQL instance, and then updates `ghcr.io/logabell/dewarr:dev`.
+a disposable PostgreSQL instance, and then updates `ghcr.io/waffull/bibliohound:dev`.
 It does not run the full application CI suite or create a GitHub release.
 
 One-time setup: the workflow file must be present on GitHub's default branch
@@ -159,22 +159,23 @@ Follow the build in GitHub Actions, or find the run with
 The summary reports a unique `dev-<commit>-<run>.<attempt>-<architecture>` image tag
 as well as `:dev`. The app displays the matching dev build identity.
 
-In your existing homelab Compose file, change only the Dewarr image:
+In your existing homelab Compose file, change only the BiblioHound image
+(the service is named `dewarr` if the install came from Dewarr):
 
 ```yaml
 services:
-  dewarr:
-    image: ghcr.io/logabell/dewarr:dev
+  bibliohound:
+    image: ghcr.io/waffull/bibliohound:dev
 ```
 
 Keep your existing environment, volumes, network, ports, and PostgreSQL service.
 After a successful build, run this from that stack's Compose directory:
 
 ```sh
-docker compose up -d --no-deps --pull always --wait dewarr
+docker compose up -d --no-deps --pull always --wait bibliohound
 ```
 
-This pulls the image before recreating Dewarr and waits for its health check.
+This pulls the image before recreating BiblioHound and waits for its health check.
 There is no need to stop the entire stack, and `docker compose restart` alone
 does not load a new image. If you use the repository's Compose files directly,
 `deploy/compose.dev.yaml` provides the image override.
@@ -271,7 +272,8 @@ Container channels have separate owners:
 - `dev` is an on-demand, single-architecture homelab build with a startup smoke test.
   It is not a fully validated release candidate. See the fast iteration workflow above.
 - `edge` follows the current checked main commit; superseded main runs cannot update it.
-- `vX.Y.Z` identifies an immutable stable release. The Git tag must match the backend,
+- `X.Y.Z` identifies an immutable stable release, published from the Git tag `vX.Y.Z`;
+  `X.Y` and `X` follow the newest release of that line. The Git tag must match the backend,
   frontend, and npm lockfile versions. Prerelease versions are not supported by this workflow.
 - `latest` follows the newest stable Git release tag. Rerunning an older version does not
   downgrade it. Main builds no longer update `latest` or a shared short-SHA tag.

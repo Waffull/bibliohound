@@ -63,6 +63,7 @@ export default function PreferenceFields({
   onChange,
   includeMedia = true,
   defaults = false,
+  clientDefaults = false,
 }: {
   overrides: Overrides;
   inherited: Preferences;
@@ -70,6 +71,8 @@ export default function PreferenceFields({
   onChange: (value: Overrides) => void;
   includeMedia?: boolean;
   defaults?: boolean;
+  /** Item 10 (10-3): downloader defaults only in Settings, for administrators. */
+  clientDefaults?: boolean;
 }) {
   const effective = { ...inherited, ...overrides };
   if (
@@ -221,12 +224,14 @@ export default function PreferenceFields({
           {origin("source_order")}
         </section>
       </div>
-      <RouteFields
-        overrides={overrides}
-        inherited={inherited}
-        origins={origins}
-        onChange={onChange}
-      />
+      {clientDefaults && (
+        <RouteFields
+          overrides={overrides}
+          inherited={inherited}
+          origins={origins}
+          onChange={onChange}
+        />
+      )}
       <details>
         <summary>
           <span className="setting-subheading">

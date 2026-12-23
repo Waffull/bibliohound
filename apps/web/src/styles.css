@@ -2909,10 +2909,6 @@ img.detail-cover {
   background: #155b40f2;
   color: #c7ffe1;
 }
-.cover-format.is-missing {
-  background: #303640ed;
-  color: #c1c6cf;
-}
 .part-number {
   display: flex;
   flex-wrap: wrap;
@@ -4031,9 +4027,10 @@ img.detail-cover {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  /* T44: the middle of the cover stays free, so a click there opens the book. */
+  justify-content: flex-start;
   gap: 8px;
-  padding: 8px;
+  padding: 18% 8px 8px;
   border-radius: inherit;
   background: linear-gradient(transparent 20%, #080d1970);
   opacity: 0;
@@ -4198,7 +4195,13 @@ img.detail-cover {
   }
 }
 
-.book-cover:has(.cover-quick-add.has-feedback) .cover-formats {
+.book-cover:has(.cover-quick-add.has-feedback) .cover-formats,
+/* T43: the hover buttons carry the format icons; the badges
+   under them showed through as a faded second set. */
+.book-link:hover .book-cover:has(.cover-quick-add) .cover-formats,
+.book-link:focus-within .book-cover:has(.cover-quick-add) .cover-formats,
+.book-cover:has(.cover-quick-add):hover .cover-formats,
+.book-cover:has(.cover-quick-add):focus-within .cover-formats {
   visibility: hidden;
 }
 

@@ -1,4 +1,5 @@
 import { CircleCheck } from "lucide-react";
+import { problemNames } from "../statusNames";
 
 type ConnectionTestStatusProps = {
   configured: boolean;
@@ -36,7 +37,7 @@ export default function ConnectionTestStatus({
     failed: "Test failed",
     connected: "Saved & connected",
     saved: "Saved · not tested",
-    attention: "Needs attention",
+    attention: problemNames.connection,
     "not-saved": "Not saved",
   }[state];
   const detail = disabled

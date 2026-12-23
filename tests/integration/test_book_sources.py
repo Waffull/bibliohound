@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select, text
 
 from app.adapters.mam import MAMClient
+from app.api.dependencies import RELEASE_CHOICE_REFUSED
 from app.db.models import (
     AcquisitionProfile,
     AcquisitionSelection,
@@ -250,6 +251,12 @@ async def test_review_inspection_honors_explicit_wedge_even_for_cached_artifact(
         lambda *args, **kwargs: MAMClient(*args, **kwargs, transport=httpx.MockTransport(handler)),
     )
     initial = await client.post(endpoint)
+    if access != "admin":
+        # Item 2: only an administrator inspects or chooses a release.
+        assert initial.status_code == 403, initial.text
+        assert initial.json()["detail"] == RELEASE_CHOICE_REFUSED
+        assert downloads == [] and not protected
+        return
     assert initial.status_code == 200, initial.text
     assert downloads == [False]
     before_review = len(calls)
@@ -319,7 +326,8 @@ async def test_rate_limit_retry_preserves_progress_and_is_bounded(
     await book_sources.run(identifier, "mam")
     assert len((await read(client, identifier)).json()["items"]) == 1
     await book_sources.run(identifier, "mam")
-    assert len(source_http["calls"]) == 2
+    # T35: the 429, then two passes (the fixture's release is another book); nothing after.
+    assert len(source_http["calls"]) == 3
 
 
 async def test_active_and_expired_worker_leases_and_exhausted_queue_projection(
@@ -525,7 +533,7 @@ async def test_empty_default_search_broadens_and_preserves_matching_and_paginati
     async def provider(owner, action, query=None, **kwargs):
         if action == "search":
             calls.append((query.q, query.offset))
-            if (scenario == "retry" and calls == [(primary, 0), ("Atmosphere Reid", 0)]) or (
+            if (scenario == "retry" and calls == [("Atmosphere Reid", 0), ("Harbor Reid", 0)]) or (
                 scenario == "retry-page"
                 and calls[-1] == ("Atmosphere", 50)
                 and calls.count(("Atmosphere", 50)) == 1
@@ -577,21 +585,20 @@ async def test_empty_default_search_broadens_and_preserves_matching_and_paginati
     await book_sources.run(UUID(saved["id"]), source)
     observed = (await read(client, saved["id"])).json()
     assert observed["status"] == "completed"
-    expected = [(primary, 0), ("Atmosphere Reid", 0), ("Atmosphere", 0)]
+    # T35: passes go main title + last name, (full author name only after results that
+    # are not the book), other edition titles + last name (this catalog's version is titled
+    # "Harbor"), then the title alone; the old full-title default is no longer a pass.
+    expected = [("Atmosphere Reid", 0), ("Harbor Reid", 0), ("Atmosphere", 0)]
     if scenario in {"page", "retry-page"}:
         expected.append(("Atmosphere", 50))
         if scenario == "retry-page":
             expected.append(("Atmosphere", 50))
     elif scenario == "retry":
-        expected.insert(2, ("Atmosphere Reid", 0))
-    elif scenario == "precise":
-        expected = [(primary, 0)]
+        expected.insert(2, ("Harbor Reid", 0))
     elif scenario == "custom":
         expected = [("custom m4b", 0)]
-    elif scenario == "default":
-        expected = [("Atmosphere", 0)]
     assert calls == expected
-    if scenario in {"default", "broaden", "precise", "retry"}:
+    if scenario in {"default", "broaden", "retry"}:
         assert len(observed["items"]) == 1
         assert observed["items"][0]["assessment"]["identity"] == "corroborated"
         if source == "prowlarr":
@@ -608,4 +615,4 @@ async def test_empty_default_search_broadens_and_preserves_matching_and_paginati
     unit = next(
         s for s in observed["sources"] if s["key"] == ("mam" if source == "mam" else "prowlarr:7")
     )
-    assert unit["query"] == ("custom m4b" if scenario == "custom" else chosen)
+    assert unit["query"] == ("custom m4b" if scenario == "custom" else "Atmosphere")

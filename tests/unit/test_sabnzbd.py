@@ -355,7 +355,7 @@ async def test_transport_failure_keeps_read_and_submit_outcomes_distinct(mutatin
                 )
             else:
                 await client.download_location("books")
-    assert caught.value.kind == (FailureKind.UNCERTAIN if mutating else FailureKind.ROUTE)
+    assert caught.value.kind == (FailureKind.UNCERTAIN if mutating else FailureKind.TIMEOUT)
     assert "private-sab-key" not in str(caught.value)
 
 

@@ -21,7 +21,7 @@ const asset = (id: string, title: string, readIssues: string[]) => ({
   open_url: `https://abs.example.test/item/${id}`,
 });
 
-test("library review links unmatched items to Dewarr and Hardcover books", async ({
+test("library review links unmatched items to BiblioHound and Hardcover books", async ({
   page,
 }) => {
   const errors: string[] = [];
@@ -70,6 +70,10 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
     series: [],
     subjects: [],
   };
+  const tab = (item: (typeof items)[number]) =>
+    item.read_issue || item.asset!.read_issues.length
+      ? "read-issue"
+      : "needs-matching";
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
@@ -89,13 +93,13 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
       };
     else if (path === "/api/setup/onboarding") data = { status: "completed" };
     else if (path === "/api/library/review/summary") {
-      const assets = items.filter((item) => item.asset);
       data = {
         total: items.length,
-        needs_matching: assets.length,
-        read_issues: items.filter(
-          (item) => item.read_issue || item.asset!.read_issues.length,
-        ).length,
+        // Each item is in one tab, so the three add up to All (T44.1).
+        needs_matching: items.filter((item) => tab(item) === "needs-matching")
+          .length,
+        read_issues: items.filter((item) => tab(item) === "read-issue").length,
+        details: 0,
         reasons: [
           { reason: "title", count: 1 },
           { reason: "Unlisted media file", count: 1 },
@@ -109,12 +113,8 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
       };
     } else if (path === "/api/library/review") {
       const kind = url.searchParams.get("kind");
-      const shown = items.filter((item) =>
-        kind === "needs-matching"
-          ? item.asset
-          : kind === "read-issue"
-            ? item.read_issue || item.asset!.read_issues.length
-            : true,
+      const shown = items.filter(
+        (item) => !kind || kind === "all" || tab(item) === kind,
       );
       data = { items: shown, total: shown.length };
     } else if (path === "/api/catalog/works") {
@@ -154,12 +154,10 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
     page.getByRole("navigation", { name: "Review filter" }),
   ).toBeVisible();
   const filters = page.getByRole("navigation", { name: "Review filter" });
-  await expect(
-    filters.getByRole("link", { name: /Needs attention/ }),
-  ).toContainText("3");
+  await expect(filters.getByRole("link", { name: /^All/ })).toContainText("3");
   await expect(
     filters.getByRole("link", { name: /Needs matching/ }),
-  ).toContainText("2");
+  ).toContainText("1");
   await expect(page.getByLabel("Most common problems")).toContainText(
     "Missing title",
   );
@@ -174,7 +172,7 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
   await expect(page).toHaveURL(/kind=read-issue/);
   await expect(cards).toHaveCount(2);
   const broken = page.getByRole("article", { name: "Broken Rip" });
-  await expect(broken).toContainText("Couldn't read files");
+  await expect(broken).toContainText("Couldn't read fully");
   await expect(
     broken.getByRole("link", { name: /Open in Audiobookshelf/ }),
   ).toHaveAttribute("href", "https://abs.example.test/item/r1");
@@ -188,7 +186,7 @@ test("library review links unmatched items to Dewarr and Hardcover books", async
     .click();
   await expect(detail).toHaveCount(0);
 
-  await filters.getByRole("link", { name: /Needs attention/ }).click();
+  await filters.getByRole("link", { name: /^All/ }).click();
   await page
     .getByRole("article", { name: "Untagged Folder" })
     .getByRole("button", { name: "Find the book" })

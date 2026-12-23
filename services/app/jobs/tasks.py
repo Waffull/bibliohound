@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -65,6 +66,10 @@ async def schedule_import_confirmation(timestamp: int) -> None:
 
     if get_settings().recovery_mode:
         return
+    from app.importing.entry_holds import retry_library_busy
+
+    async with session_factory()() as db, db.begin():
+        await retry_library_busy(db)
     # A busy entry must not consume the candidate window ahead of eligible work.
     # Bound each transaction and each tick while draining more than one page.
     for _ in range(5):
@@ -169,9 +174,14 @@ async def check_destination(operation_id: str) -> None:
 
 @tasks.task(name="organization.inspect", queue="inspection", retry=3)
 async def inspect_completed_download(operation_id: str) -> None:
+    from app.importing.hold_reasons import remember_error
     from app.importing.workflow import run_inspection
 
-    await run_inspection(UUID(operation_id))
+    try:
+        await run_inspection(UUID(operation_id))
+    except Exception as error:
+        await remember_error(UUID(operation_id), error)
+        raise
 
 
 @tasks.task(name="system.probe", queue="system", retry=3)
@@ -326,9 +336,68 @@ async def download_attempt(attempt_id: str) -> None:
 
 @tasks.task(name="organization.automatic", queue="imports", retry=3)
 async def automatic_import(automatic_id: str) -> None:
-    from app.importing.automatic import run
+    from app.importing.automatic import remember_run_error, run
 
-    await run(UUID(automatic_id))
+    try:
+        await run(UUID(automatic_id))
+    except Exception as error:
+        await remember_run_error(UUID(automatic_id), error)
+        raise
+
+
+@tasks.periodic(cron="*/10 * * * *")
+@tasks.task(name="organization.library.live-check", queue="metadata", retry=0)
+async def library_live_check(timestamp: int) -> None:
+    """T38: the live library check, recorded for the replay."""
+    from app.importing.live_check import check_all
+
+    if get_settings().recovery_mode:
+        return
+    await check_all()
+
+
+@tasks.periodic(cron="*/5 * * * *")
+@tasks.task(name="catalog.series-facts", queue="metadata", retry=0)
+async def series_facts(timestamp: int) -> None:
+    """T39: series facts for open requests from Hardcover, then
+    Audible, then Wikidata; cached, paced, and never blocking a download."""
+    from app.domain.series_sources import refresh_open_requests
+
+    if get_settings().recovery_mode:
+        return
+    await refresh_open_requests()
+
+
+@tasks.periodic(cron="*/15 * * * *")
+@tasks.task(name="acquisition.downloads.rearm", queue="acquisition", retry=3)
+async def rearm_downloads(timestamp: int) -> None:
+    """#80: downloads held as unreachable before the fix get one more read-only check."""
+    from app.domain.download_attempts import rearm_unreachable
+
+    if get_settings().recovery_mode:
+        return
+    async with session_factory()() as db, db.begin():
+        await rearm_unreachable(db)
+
+
+@tasks.periodic(cron="23 * * * *")
+@tasks.task(
+    name="acquisition.wanted-research", queue="acquisition", lock="acquisition.wanted-research"
+)
+async def research_wanted(timestamp: int) -> None:
+    """Fork item 4 (D8): search again for requests that are still waiting."""
+    from app.domain.wanted_research import run_once
+
+    await run_once()
+
+
+@tasks.periodic(cron="41 * * * *")
+@tasks.task(name="catalog.duplicate-records", queue="metadata", lock="catalog.duplicate-records")
+async def merge_duplicate_records(timestamp: int) -> None:
+    """T44: join records of one book, where no private record shows."""
+    from app.domain.duplicate_books import merge_duplicates
+
+    await merge_duplicates()
 
 
 @tasks.task(name="acquisition.fulfillment", queue="acquisition", retry=3)
@@ -339,13 +408,54 @@ async def reconcile_fulfillment(work_id: str) -> None:
         await reconcile_work(db, UUID(work_id))
 
 
+_HOLD_PASS_ERRORS = set()
+
+
+_EVERY: dict[str, float] = {}
+
+
+def _every(seconds, key, step):
+    """Run ``step`` at most once per ``seconds`` in this process (the scheduler runs every
+    10 s; these passes read whole tables)."""
+    import time
+
+    async def run(db):
+        now = time.monotonic()
+        if now - _EVERY.get(key, -seconds) < seconds:
+            return None
+        _EVERY[key] = now
+        return await step(db)
+
+    return run
+
+
+async def _hold_pass(db, name, step):
+    """Run one hold pass in a savepoint: an error rolls back that pass only, is logged once
+    per process, and download scheduling carries on (fork, 2026-12-12). Each pass
+    already skips a failing hold by itself; this is the backstop."""
+    try:
+        async with db.begin_nested():
+            await step(db)
+    except Exception as error:  # never let a hold pass stop download scheduling
+        key = (name, type(error).__name__, str(error)[:200])
+        if key not in _HOLD_PASS_ERRORS:
+            _HOLD_PASS_ERRORS.add(key)
+            logging.getLogger(__name__).exception("Download scheduler: %s pass skipped", name)
+
+
 @tasks.periodic(cron="* * * * * */10")
 @tasks.task(name="acquisition.downloads.schedule", queue="acquisition", retry=3)
 async def schedule_downloads(timestamp: int) -> None:
     from sqlalchemy import or_, text
 
     from app.db.models import AutomaticImport, AutomaticImportContinuation, DownloadAttempt
-    from app.importing.automatic import recover
+    from app.importing.automatic import (
+        close_dead_holds,
+        recheck_font_obfuscation,
+        recheck_for_build,
+        recover,
+        retry_held_once,
+    )
     from app.importing.reuse import recover as recover_reuse
     from app.jobs.queue import enqueue
 
@@ -386,6 +496,28 @@ async def schedule_downloads(timestamp: int) -> None:
         )
         for automatic_id in automatic_rows:
             await recover(db, automatic_id)
+        # 0.9.3: holds written before this version are rechecked once, by themselves.
+        # Holds with nothing left to do close quietly; the rest are re-decided once per build.
+        # Holds and stalls after the importer started; one-time copy-step recheck.
+        # Fork (2026-12-12): none of these hold passes may fail download scheduling.
+        from app.domain.collection_books import split_existing
+        from app.domain.plain_messages import rewrite_stored
+        from app.importing.entry_holds import scheduler_pass
+        from app.importing.staging_repair import repair_and_release as repair_staging
+
+        for name, step in (
+            # T38: staging beside a Grimmory library, existing
+            # collection requests split per book, stored messages as one plain sentence.
+            ("staging beside the library", _every(600, "staging", repair_staging)),
+            ("collection split", split_existing),
+            ("plain messages", _every(600, "plain", rewrite_stored)),
+            ("one-time retry", retry_held_once),
+            ("font recheck", recheck_font_obfuscation),
+            ("dead-hold closer", close_dead_holds),
+            ("per-build recheck", recheck_for_build),
+            ("entry holds", scheduler_pass),
+        ):
+            await _hold_pass(db, name, step)
         continuations = await db.scalars(
             select(AutomaticImportContinuation.id)
             .join(Operation, Operation.id == AutomaticImportContinuation.operation_id)
@@ -617,6 +749,13 @@ async def reject_failed_import(attempt_id: str) -> None:
     from app.domain.download_recovery import reject_inspected
 
     await reject_inspected(UUID(attempt_id))
+
+
+@tasks.task(name="acquisition.files-gone", queue="downloads", retry=3)
+async def research_missing_files(attempt_id: str) -> None:
+    from app.importing.missing_files import research
+
+    await research(UUID(attempt_id))
 
 
 @tasks.periodic(cron="*/5 * * * *")

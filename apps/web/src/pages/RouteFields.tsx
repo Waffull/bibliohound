@@ -63,6 +63,30 @@ export function primaryDownloaderPreference(
   );
 }
 
+/** Item 10: clients are chosen only in Settings; elsewhere they are shown, not picked. */
+export function ClientSummary({
+  preferences,
+  downloaders,
+}: {
+  preferences: Partial<Preferences> | undefined;
+  downloaders: DownloaderChoice[];
+}) {
+  const lines = (["torrent", "nzb"] as const).map((protocol) => {
+    const id = protocolPreference(preferences, protocol, downloaders);
+    const client = downloaders.find((item) => item.id === id);
+    const kind = protocol === "nzb" ? "Usenet" : "Torrent";
+    return client
+      ? `${kind} releases go to ${client.name}`
+      : `${kind} releases: no ready client`;
+  });
+  return (
+    <p className="muted" aria-label="Download clients">
+      {lines.join(" · ")}. Download clients are chosen by release type in
+      Settings.
+    </p>
+  );
+}
+
 export function downloaderLabel(item: { name: string; protocol?: string }) {
   if (item.protocol === "nzb") return `${item.name} · Usenet`;
   if (item.protocol === "torrent") return `${item.name} · Torrents`;
@@ -129,6 +153,32 @@ function useOptions(enabled: boolean) {
   });
 }
 
+type Readiness = components["schemas"]["ProtocolReadiness"];
+
+/** Item 10: whether releases of this type download now, or the exact check that fails. */
+function ProtocolStatus({ status }: { status?: Readiness }) {
+  if (!status) return null;
+  const kind = status.protocol === "nzb" ? "Usenet" : "Torrent";
+  return (
+    <div className="muted" aria-label={`${kind} download readiness`}>
+      <p>
+        {status.ready
+          ? `${kind} releases: ready · ${status.client_name}`
+          : `${kind} releases: not ready · ${status.reason}`}
+      </p>
+      {(status.folders || []).some((folder) => !folder.ready) && (
+        <ul>
+          {(status.folders || []).map((folder) => (
+            <li key={folder.destination_id}>
+              {folder.name}: {folder.ready ? "ready" : folder.reason}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function RouteFields({
   overrides,
   inherited,
@@ -162,8 +212,8 @@ export default function RouteFields({
 
       <p className="muted">
         Finished books use the folders configured in Libraries. Each download
-        client keeps its own download folder; Dewarr imports from there into
-        your ebook or audiobook library.
+        client keeps its own download folder; BiblioHound imports from there
+        into your ebook or audiobook library.
       </p>
       <Notice error={options.error} />
       {downloaderFields.map(({ field, protocol }) => {
@@ -219,6 +269,11 @@ export default function RouteFields({
                 {protocol === "torrent" ? "torrent" : "Usenet"} client.
               </p>
             )}
+            <ProtocolStatus
+              status={options.data?.protocols?.find(
+                (item) => item.protocol === protocol,
+              )}
+            />
             {Object.hasOwn(overrides, field) && (
               <div className="preference-origin">
                 <SettingHelp label="inherited value">

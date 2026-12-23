@@ -1,0 +1,98 @@
+/* T44.1: the tabs of Requests and Library review under their names in the left menu. */
+.nav-groups,
+.nav-group,
+.nav-group-lines {
+  display: flex;
+  flex-direction: column;
+}
+.nav-groups {
+  gap: 6px;
+}
+.nav-group-lines {
+  gap: 2px;
+}
+.nav-group-lines[hidden] {
+  display: none;
+}
+.nav-group-head {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+.nav-group-head a {
+  flex: 1;
+  min-width: 0;
+  padding-right: 8px;
+}
+.sidebar .nav-group-toggle {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  min-width: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: #c7d2fe;
+}
+.sidebar .nav-group-toggle:hover {
+  background: #1b263b;
+}
+.sidebar .nav-group-toggle:focus-visible,
+.sidebar nav a:focus-visible {
+  outline: 2px solid #c7d2fe;
+  outline-offset: -2px;
+}
+.nav-group[data-open="true"] .nav-group-toggle svg {
+  transform: rotate(180deg);
+}
+.nav-group .nav-line {
+  gap: 6px;
+  padding: 6px 10px 6px 30px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.nav-group-head svg {
+  flex: none;
+}
+/* The open page and tab are marked by a bar and an underline, not by colour alone. */
+.sidebar nav a.active {
+  box-shadow: inset 4px 0 0 #c7d2fe;
+}
+.nav-group .nav-line[aria-current="page"] {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+/* An inline-block takes no part in the underline of its link. */
+.nav-group .nav-line .nav-count {
+  display: inline-block;
+}
+/* The side menu is as high as the window; with both groups open it scrolls. */
+@media (min-width: 721px) {
+  .sidebar #main-navigation {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .sidebar .nav-caption {
+    margin-top: 24px;
+  }
+}
+/* A phone's menu has two columns; a group takes both. */
+@media (max-width: 720px) {
+  .nav-groups {
+    grid-column: 1 / -1;
+  }
+  .nav-group-lines {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-bottom: 6px;
+  }
+  .nav-group .nav-line {
+    min-height: 40px;
+  }
+  .sidebar .nav-group-toggle {
+    flex-basis: 48px;
+    min-height: 44px;
+  }
+}

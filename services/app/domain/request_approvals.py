@@ -1,4 +1,11 @@
-"""Approve or decline a book request, optionally starting the approver's download."""
+"""Approve or decline a book request; an approved request downloads as its owner.
+
+D8 option 2 (2026-12-14): approving starts the owner's own search and download of
+exactly this request, whether or not the owner may download unattended, and the hourly
+re-search keeps trying (app.domain.wanted_research). The approver never downloads it as
+themselves, so no second request is made. ``download`` is kept for the
+command receipt only: Approve and Download do the same.
+"""
 
 from datetime import UTC, datetime
 from uuid import UUID
@@ -7,7 +14,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.db.models import AcquisitionIntent, AcquisitionReason, AuditEvent, Operation, User
-from app.domain.acquisition import RequestSpec, evaluate
+from app.domain.acquisition import evaluate
 from app.domain.operations import transaction_lock
 from app.domain.permissions import MANAGE_REQUESTS, has
 from app.domain.work_graph import acquisition_lock
@@ -38,6 +45,27 @@ async def approval_download_started(db, work_id) -> bool:
             .limit(1)
         )
     )
+
+
+async def owner_download(db, owner, intent, key):
+    """Start the owner's own search and download for an approved request.
+
+    The approval stands whatever happens here: a search that cannot start now (no release
+    yet, a download client offline) is tried again by the hourly re-search.
+    """
+    from app.domain.quick_add import research
+
+    if not owner or not owner.active or owner.role == "viewer":
+        return False, None
+    try:
+        async with db.begin_nested():
+            operation = await research(db, owner, intent, key)
+    except HTTPException as exc:
+        message = exc.detail if isinstance(exc.detail, str) else "Download could not start"
+        return False, f"Approved; the download will be tried again: {message}"
+    if operation is None:
+        return False, None
+    return operation.status in {"queued", "running"}, operation.message
 
 
 async def decide(db, actor, intent_id, status, note, download, expected_status, key):
@@ -90,33 +118,11 @@ async def decide(db, actor, intent_id, status, note, download, expected_status, 
         )
     owner = await db.get(User, intent.owner_id)
     started, message = False, None
-    if status == "approved" and download:
-        from app.domain.quick_add import begin
-
-        try:
-            async with db.begin_nested():
-                _apply(matching, status, actor, note)
-                await evaluate(db, owner, intent)
-                await db.flush()
-                operation = await begin(
-                    db,
-                    actor,
-                    intent.work_id,
-                    RequestSpec.model_validate(intent.specification),
-                    f"approval-download:{key}",
-                    dispatch=True,
-                )
-            started = operation.status in {"queued", "running"}
-            message = operation.message
-        except HTTPException as exc:
-            # The savepoint restores the request, so a failed download can be tried again.
-            message = exc.detail if isinstance(exc.detail, str) else "Download could not start"
-            for reason in matching:
-                await db.refresh(reason)
-    else:
-        _apply(matching, status, actor, note)
-        await evaluate(db, owner, intent)
-        await db.flush()
+    _apply(matching, status, actor, note)
+    await evaluate(db, owner, intent)
+    await db.flush()
+    if status == "approved":
+        started, message = await owner_download(db, owner, intent, f"approval-download:{key}")
     recorded = matching[0].approval_status
     db.add(
         AuditEvent(

@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, ExternalLink } from "lucide-react";
 import { api, result } from "../api/client";
@@ -11,39 +12,13 @@ import InfiniteScroll from "../components/InfiniteScroll";
 import { useLibraryReviewCount } from "../hooks/useLibraryReviewCount";
 import { usePagedQuery } from "../hooks/usePagedQuery";
 import ProviderSearch from "./ProviderSearch";
+import { bookNames, reviewNames } from "../statusNames";
 import { searchTitle } from "../titleLabels";
+import { reviewKind, reviewTabs } from "./reviewTabs";
 
 type Asset = components["schemas"]["AssetView"];
 type ReadIssue = components["schemas"]["ReadIssueView"];
 type Item = components["schemas"]["ReviewItem"];
-type Summary = components["schemas"]["ReviewSummary"];
-type Kind = "all" | "needs-matching" | "read-issue" | "details";
-
-const KINDS: {
-  id: Kind;
-  label: string;
-  count: (summary: Summary) => number;
-}[] = [
-  { id: "all", label: "Needs attention", count: (s) => s.total },
-  {
-    id: "needs-matching",
-    label: "Needs matching",
-    count: (s) => s.needs_matching,
-  },
-  {
-    id: "read-issue",
-    label: "Couldn't read fully",
-    count: (s) => s.read_issues,
-  },
-  {
-    id: "details",
-    label: "Missing details",
-    count: (s) => s.details ?? 0,
-  },
-];
-const isKind = (value: string | null): value is Kind =>
-  KINDS.some((kind) => kind.id === value);
-
 const SOURCES = [
   ["dewarr", "In your catalog"],
   ["hardcover", "On Hardcover"],
@@ -78,8 +53,7 @@ const itemTitle = (item: Item) =>
 
 export default function LibraryReview() {
   const [params, setParams] = useSearchParams();
-  const rawKind = params.get("kind");
-  const kind: Kind = isKind(rawKind) ? rawKind : "all";
+  const kind = reviewKind(params.get("kind"));
   const reason = (params.get("reason") || "").slice(0, 40);
   const q = (params.get("q") || "").slice(0, 300);
   const selectedKey = params.get("item");
@@ -121,6 +95,26 @@ export default function LibraryReview() {
     retry: false,
   });
   // Offset pages can overlap when items are resolved or synced between page loads.
+  // T43: "No catalog match" for one, several or all items.
+  const cache = useQueryClient();
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const dismiss = useMutation({
+    mutationFn: async (ids: string[]) =>
+      result(
+        await api.POST("/api/library/review/dismiss", {
+          body: { asset_ids: ids },
+        }),
+      ),
+    onSuccess: async (outcome) => {
+      setPicked(new Set());
+      setResolved(
+        `${outcome.done} marked "No catalog match"` +
+          (outcome.refused ? `, ${outcome.refused} not changed` : ""),
+      );
+      await cache.invalidateQueries({ queryKey: ["library-review"] });
+      await cache.invalidateQueries({ queryKey: ["library"] });
+    },
+  });
   const shown = [
     ...new Map(
       (items.data?.items ?? []).map((item) => [itemKey(item), item]),
@@ -161,7 +155,7 @@ export default function LibraryReview() {
     <div className="library-review">
       <h1 className="workspace-title">Library review</h1>
       <nav className="page-tabs" aria-label="Review filter">
-        {KINDS.map(({ id, label, count }) => {
+        {reviewTabs.map(({ id, title, count }) => {
           const total = summary.data ? count(summary.data) : 0;
           const next = new URLSearchParams(params);
           next.delete("item");
@@ -175,12 +169,8 @@ export default function LibraryReview() {
               to={`?${next}`}
               aria-current={kind === id && !reason ? "page" : undefined}
             >
-              {label}
-              {total > 0 && (
-                <span className="requests-tab-count">
-                  {total > 999 ? "999+" : total}
-                </span>
-              )}
+              {title}
+              {total > 0 && <span className="requests-tab-count">{total}</span>}
             </Link>
           );
         })}
@@ -252,15 +242,71 @@ export default function LibraryReview() {
       {items.isPending ? (
         <Loading />
       ) : shown.length ? (
-        <div className="review-grid">
-          {shown.map((item) => (
-            <ReviewCard
-              key={itemKey(item)}
-              item={item}
-              open={() => update({ item: itemKey(item) })}
-            />
-          ))}
-        </div>
+        <>
+          {shown.some(dismissable) && (
+            <div
+              className="request-bulk-bar"
+              role="toolbar"
+              aria-label="Actions on selected review items"
+            >
+              <span role="status">{picked.size} selected</span>
+              <button
+                type="button"
+                disabled={dismiss.isPending}
+                onClick={() =>
+                  setPicked(
+                    new Set(shown.filter(dismissable).map((i) => i.asset!.id)),
+                  )
+                }
+              >
+                Select all {shown.filter(dismissable).length} shown
+              </button>
+              <button
+                type="button"
+                disabled={dismiss.isPending || !picked.size}
+                onClick={() => setPicked(new Set())}
+              >
+                Clear selection
+              </button>
+              <button
+                type="button"
+                disabled={dismiss.isPending || !picked.size}
+                onClick={() => dismiss.mutate([...picked])}
+              >
+                No catalog match
+              </button>
+            </div>
+          )}
+          <Notice error={dismiss.error} />
+          <div className="review-grid">
+            {shown.map((item) => (
+              <ReviewCard
+                key={itemKey(item)}
+                item={item}
+                open={() => update({ item: itemKey(item) })}
+                picked={!!item.asset && picked.has(item.asset.id)}
+                onPick={
+                  dismissable(item)
+                    ? () =>
+                        setPicked((current) => {
+                          const next = new Set(current);
+                          const id = item.asset!.id;
+                          if (next.has(id)) next.delete(id);
+                          else next.add(id);
+                          return next;
+                        })
+                    : undefined
+                }
+                onDismiss={
+                  dismissable(item)
+                    ? () => dismiss.mutate([item.asset!.id])
+                    : undefined
+                }
+                busy={dismiss.isPending}
+              />
+            ))}
+          </div>
+        </>
       ) : (
         !items.isError && (
           <Empty
@@ -334,7 +380,35 @@ function Chip({
   );
 }
 
-function ReviewCard({ item, open }: { item: Item; open: () => void }) {
+/** The same rule as `review_kind` on the server: every item is in exactly one tab. */
+function itemStatus({ asset }: Item) {
+  if (!asset) return "read-issue";
+  if (
+    asset.read_issues?.some((issue) => issue === "title" || issue === "authors")
+  )
+    return "read-issue";
+  return asset.match_status === "needs-review" ? "needs-matching" : "details";
+}
+
+function dismissable(item: Item) {
+  return item.asset?.match_status === "needs-review";
+}
+
+function ReviewCard({
+  item,
+  open,
+  picked = false,
+  onPick,
+  onDismiss,
+  busy = false,
+}: {
+  item: Item;
+  open: () => void;
+  picked?: boolean;
+  onPick?: () => void;
+  onDismiss?: () => void;
+  busy?: boolean;
+}) {
   const asset = item.asset;
   const issue = item.read_issue;
   const title = itemTitle(item);
@@ -345,7 +419,9 @@ function ReviewCard({ item, open }: { item: Item; open: () => void }) {
     ? asset.medium === "audio"
       ? "Audiobook"
       : "Ebook"
-    : "Files not read";
+    : "Unknown format";
+  // The one tab the item is in, by the rule its number is counted with.
+  const status = itemStatus(item);
   const linked = Boolean(
     asset &&
     asset.match_status !== "needs-review" &&
@@ -369,14 +445,13 @@ function ReviewCard({ item, open }: { item: Item; open: () => void }) {
             </p>
           )}
           <div className="review-chips">
-            {asset?.match_status === "needs-review" && (
-              <Chip tone="match">Needs matching</Chip>
-            )}
-            {linked && <Chip tone="linked">Matched</Chip>}
+            <Chip tone={status === "read-issue" ? "error" : "match"}>
+              {reviewNames[status]}
+            </Chip>
+            {linked && <Chip tone="linked">{bookNames.matched}</Chip>}
             {item.parts && (
               <Chip tone="match">{`Part ${asset!.part_index} of ${item.parts.total}`}</Chip>
             )}
-            {!asset && <Chip tone="error">Couldn't read files</Chip>}
             {reasons.map((reason) => (
               <Chip tone={asset ? "warn" : "error"} key={reason}>
                 {reasonLabel(reason)}
@@ -386,6 +461,16 @@ function ReviewCard({ item, open }: { item: Item; open: () => void }) {
         </div>
       </div>
       <footer className="review-card-actions">
+        {onPick && (
+          <label>
+            <input type="checkbox" checked={picked} onChange={onPick} /> Select
+          </label>
+        )}
+        {onDismiss && (
+          <button type="button" disabled={busy} onClick={onDismiss}>
+            No catalog match
+          </button>
+        )}
         <a
           href={asset ? asset.open_url : issue!.open_url}
           target="_blank"
@@ -414,6 +499,7 @@ function BackendReport({
   linked = [],
   parts,
   openUrl,
+  unread,
 }: {
   kind: string;
   title: string;
@@ -430,6 +516,7 @@ function BackendReport({
       })
     | null;
   openUrl: string;
+  unread: boolean;
 }) {
   const missingParts = parts
     ? Array.from({ length: parts.total }, (_, i) => i + 1).filter(
@@ -494,7 +581,7 @@ function BackendReport({
         )}
         {reasons.length > 0 && (
           <div>
-            <dt>Couldn't read</dt>
+            <dt>{reviewNames[unread ? "read-issue" : "details"]}</dt>
             <dd>
               <ul className="review-read-values">
                 {reasons.map((reason) => (
@@ -567,6 +654,7 @@ function AssetReview({
           library={asset.library_name}
           paths={(asset.files || []).map((file) => file.path)}
           reasons={asset.read_issues || []}
+          unread={itemStatus(item) === "read-issue"}
           values={item.issue_values}
           linked={
             asset.match_status !== "needs-review" ? item.linked_titles : []
@@ -653,12 +741,13 @@ function ReadIssueReview({ issue }: { issue: ReadIssue }) {
         library={issue.library_name}
         paths={issue.path ? [issue.path] : []}
         reasons={issue.reasons}
+        unread
         openUrl={issue.open_url}
       />
       <div className="review-next-step">
         <h3>How to fix it</h3>
         <p>
-          {`Dewarr couldn't read this item's files, so it can't count it as owned or link it to a book yet. Check the item in ${appName(issue.server_kind)}, then run a library sync. Once its files can be read, it moves to Needs matching.`}
+          {`BiblioHound couldn't read this item's files, so it can't count it as owned or link it to a book yet. Check the item in ${appName(issue.server_kind)}, then run a library sync. Once its files can be read, it moves to ${reviewNames["needs-matching"]}.`}
         </p>
       </div>
     </>

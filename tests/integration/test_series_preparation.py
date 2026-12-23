@@ -82,7 +82,9 @@ async def test_hydrates_freezes_and_searches_once_without_authorizing_downloads(
         )
     await book_sources.run(UUID(value["id"]), "mam")
     assert (await read(client, value["id"])).json()["status"] == "completed"
-    assert len(source_http["calls"]) == 2
+    # T35: the book query takes two passes (the fixture's release is another book), plus the
+    # series query.
+    assert len(source_http["calls"]) == 3
     await prep.run(UUID(value["id"]))
     async with database() as db:
         user = await db.get(User, UUID(admin["id"]))
@@ -296,7 +298,7 @@ async def test_real_worker_resumes_preparation_before_source_jobs(
     result = (await read(client, value["id"])).json()
     assert result["status"] == "completed", result
     assert result["catalog_preparation"]["state"] == "completed"
-    assert len(source_http["calls"]) == 2
+    assert len(source_http["calls"]) == 3  # T35: two book passes plus the series query
     assert [call[-1] for call in service.calls] == [0, 1, 0, 1]
 
 

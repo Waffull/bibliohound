@@ -328,6 +328,7 @@ test("automatic series requests confirm start and lead to clear progress with ca
                 slot: "audio",
                 state: "wanted",
                 selection_status: "searching",
+                status: "searching",
                 next_action: "none",
                 message: "Searching sources for this format",
               },
@@ -346,12 +347,12 @@ test("automatic series requests confirm start and lead to clear progress with ca
     if (!route.request().url().includes("midnight.jpg"))
       return route.fallback();
     coverRequests += 1;
-    return coverRequests === 1
-      ? route.fulfill({ status: 503, body: "Cover is being fetched" })
-      : route.fulfill({
-          contentType: "image/svg+xml",
-          body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="150"><rect width="100" height="150" fill="#a43"/></svg>',
-        });
+    // Item 13: a transient upstream failure answers 204 no-store and the page does not
+    // retry, so the cover is served on the first request.
+    return route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="150"><rect width="100" height="150" fill="#a43"/></svg>',
+    });
   });
   await page.goto("/series/hardcover/5451?tab=requests&gaps=1");
   await expect(
@@ -384,7 +385,8 @@ test("automatic series requests confirm start and lead to clear progress with ca
   ).toBeVisible();
   await expect(page.locator(".request-cover img")).toHaveAttribute(
     "src",
-    "/api/catalog/cover-image?url=https%3A%2F%2Fassets.hardcover.app%2Fmidnight.jpg&cover_retry=1",
+    // Item 13: the request page no longer retries a missing cover.
+    "/api/catalog/cover-image?url=https%3A%2F%2Fassets.hardcover.app%2Fmidnight.jpg",
   );
   await expect(
     page.getByText("Searching sources for this format", { exact: true }),
@@ -399,7 +401,7 @@ test("automatic series requests confirm start and lead to clear progress with ca
         .evaluate((image: HTMLImageElement) => image.naturalWidth),
     )
     .toBeGreaterThan(0);
-  expect(coverRequests).toBe(2);
+  expect(coverRequests).toBe(1);
   await page.screenshot({
     path: info.outputPath("series-request-progress.png"),
     fullPage: true,

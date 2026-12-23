@@ -7,26 +7,42 @@ from uuid import UUID, uuid4
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.models import NotificationEvent
+from app.status_names import status_name
 
 EVENTS = {
-    "request.pending": "Request needs approval",
+    "request.pending": f"Request: {status_name('pending')}",
     "request.approved": "Request approved",
     "request.declined": "Request declined",
     "download.started": "Download started",
-    "import.available": "Available in your library",
-    "operation.held": "Held for review",
+    "import.available": status_name("library"),
+    "operation.held": f"{status_name('stuck')} or {status_name('review')}",
     "operation.failed": "Operation failed",
     "discovery.list": "New list match",
     "discovery.author": "New author match",
     "discovery.series": "New series match",
     "discovery.gap": "New series gap",
-    "connection.problem": "Connection problem",
+    "connection.problem": status_name("connection", within=("problems",)),
     "download.stalled": "Download stalled",
     "download.retried": "Download retried",
     "download.gave_up": "Download recovery stopped",
+    # T23-2: administrators only; a request still waiting after several searches.
+    "request.waiting": f"Request: {status_name('waiting')}",
 }
+
+
+def event_title(event_type: str, path: str) -> str | None:
+    """The title of one notification. A held step is named as its request is (T44.1): the
+    link tells a held download from a held import."""
+    if event_type == "operation.held":
+        if path.startswith("/requests"):
+            return status_name("stuck")
+        if path.startswith("/organization/inspections"):
+            return status_name("review")
+    return EVENTS.get(event_type)
+
+
 DEFAULT_MEMBER_EVENTS = [
-    key for key in EVENTS if key not in {"connection.problem", "request.pending"}
+    key for key in EVENTS if key not in {"connection.problem", "request.pending", "request.waiting"}
 ]
 
 

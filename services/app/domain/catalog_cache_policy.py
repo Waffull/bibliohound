@@ -18,6 +18,8 @@ def lifetime(provider, path, document):
         return timedelta(days=1)
     if provider == "openlibrary" and path.startswith(("works/", "authors/")):
         return timedelta(days=1)
+    if provider == "wikidata" and path == "sparql":
+        return timedelta(days=7)  # T39: series lookups; positions rarely change
     if name == "DiscoveryBooks":
         return timedelta(hours=1)
     if name.startswith(("Discovery", "Upcoming")):

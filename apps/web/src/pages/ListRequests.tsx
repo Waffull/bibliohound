@@ -11,15 +11,21 @@ import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
 import DownloadConstraints from "./DownloadConstraints";
 import { randomUUID } from "../randomUUID";
+import {
+  bookNames,
+  requestNames,
+  reviewNames,
+  stepNames,
+} from "../statusNames";
 
 type Spec = components["schemas"]["RequestOptions"];
 const states: Record<string, string> = {
-  satisfied: "Available",
-  wanted: "Missing",
-  pending: "Already requested",
-  "awaiting-inventory": "Check inventory",
-  paused: "Waiting for approval",
-  unresolved: "Needs review",
+  satisfied: requestNames.library,
+  wanted: bookNames.missing,
+  pending: bookNames.requested,
+  "awaiting-inventory": stepNames["check-inventory"],
+  paused: requestNames.pending,
+  unresolved: reviewNames["needs-matching"],
 };
 const media: Record<string, string> = {
   ebook: "Ebook",
@@ -217,7 +223,7 @@ function ListRequestEditor({
     batchMode === "ebook" || batchMode === "audio" ? batchMode : undefined,
   );
   const waitingForApproval = value?.records.some((record) =>
-    record.targets.some((target) => target.message === "Waiting for approval"),
+    record.targets.some((target) => target.message === requestNames.pending),
   );
   return (
     <section className="panel editor" aria-label="List wanted media">
@@ -378,8 +384,8 @@ function ListRequestEditor({
                 ) : (
                   record.targets.map((t) => (
                     <p key={t.slot}>
-                      {t.message === "Waiting for approval"
-                        ? `${media[t.slot]}: Waiting for approval`
+                      {t.message === requestNames.pending
+                        ? `${media[t.slot]}: ${requestNames.pending}`
                         : `${media[t.slot]}: ${states[t.state] || t.state} · ${t.message}`}
                     </p>
                   ))
@@ -435,8 +441,9 @@ function ListRequestEditor({
               {value.receipt.length === 1 ? "link" : "links"}. Reopening this
               receipt does not request these books again.{" "}
               {waitingForApproval
-                ? "They are waiting for approval before a download can start."
-                : "Open a book to choose a release or manage its request reasons."}
+                ? "They are ${requestNames.pending}: a download starts once they are approved."
+                : // T19-2 (D8): members never pick a release.
+                  "They are searched for and downloaded automatically. Open a book to manage its request reasons."}
             </p>
           )}
         </>

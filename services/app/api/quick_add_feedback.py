@@ -23,7 +23,25 @@ class QuickAddSourceCheck(BaseModel):
 
 class QuickAddView(OperationView):
     request_id: UUID | None = None
+    # T44.1: the status its request shows (a key of status_names.json), once it stopped.
+    request_status: str | None = None
     source_checks: list[QuickAddSourceCheck] = Field(default_factory=list)
+
+
+async def _request_status(db, operation) -> str | None:
+    from app.api.requests import view
+    from app.db.models import AcquisitionIntent, User
+
+    intent_id = operation.payload.get("intent_id")
+    if operation.status not in {"held", "failed"} or not intent_id:
+        return None
+    intent = await db.get(AcquisitionIntent, UUID(str(intent_id)))
+    owner = await db.get(User, operation.owner_id)
+    if intent is None or owner is None or intent.owner_id != owner.id:
+        return None
+    shown = {target.status for target in (await view(db, owner, intent)).targets}
+    order = ("pending", "stuck", "review", "waiting")
+    return next((status for status in order if status in shown), None)
 
 
 async def quick_add_view(db, operation):
@@ -60,5 +78,6 @@ async def quick_add_view(db, operation):
     return QuickAddView(
         **OperationView.model_validate(operation).model_dump(),
         request_id=operation.payload.get("intent_id"),
+        request_status=await _request_status(db, operation),
         source_checks=checks,
     )

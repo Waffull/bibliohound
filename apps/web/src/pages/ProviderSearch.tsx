@@ -13,6 +13,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { BookCard, Empty, Loading, Notice } from "../components";
+import { requestNames } from "../statusNames";
 
 type Book = components["schemas"]["BookData"];
 type Work = components["schemas"]["WorkView"];
@@ -335,7 +336,7 @@ function SearchAvailability({
         {work.availability.owned ? (
           <Check size={12} aria-hidden="true" />
         ) : null}
-        {work.availability.owned ? "In library" : "In catalog"}
+        {work.availability.owned ? requestNames.library : "In catalog"}
       </span>
       {work.availability.ebook ? <span>Ebook</span> : null}
       {work.availability.audio ? <span>Audio</span> : null}

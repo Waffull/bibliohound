@@ -87,7 +87,7 @@ async def approve_route(
         raise HTTPException(
             409,
             "Downloads are disabled on this server. Ask an administrator to set "
-            "BOOK_DOWNLOAD_DISPATCH_ENABLED=true and restart Dewarr.",
+            "BOOK_DOWNLOAD_DISPATCH_ENABLED=true and restart BiblioHound.",
         )
     user = await db.get(User, owner_id, populate_existing=True)
     if not user or not user.active or user.role == "viewer":
@@ -107,6 +107,21 @@ async def approve_route(
     policy = await db.scalar(query.execution_options(populate_existing=True))
     if not policy:
         raise HTTPException(409, "An administrator must approve automatic imports for this route")
+    # T19-1: name the exact check instead of check_policy's catch-all "approval changed".
+    if not policy.enabled:
+        raise HTTPException(
+            409,
+            "Automatic imports are turned off for this library folder. An administrator "
+            "can turn them on in Settings → Libraries.",
+        )
+    approver = await db.get(User, policy.approved_by, populate_existing=True)
+    if not approver or not approver.active or approver.role != "admin":
+        raise HTTPException(
+            409,
+            "The administrator who approved automatic imports for this library folder is no "
+            "longer an active administrator. An administrator must approve them again in "
+            "Settings → Libraries.",
+        )
     snapshot = {
         "policy_id": str(policy.id),
         "policy_generation": policy.generation,

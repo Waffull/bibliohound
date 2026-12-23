@@ -17,6 +17,7 @@ from app.adapters.contracts import (
     DownloadState,
     FailureKind,
     SubmissionReceipt,
+    transport_failure,
 )
 from app.adapters.http import configured_url
 from app.adapters.qbittorrent import absolute_path, validate_attempt_tag
@@ -227,11 +228,11 @@ class NzbClient:
             async with asyncio.timeout(50):
                 response = await self.client.post("jsonrpc", json=body)
         except (httpx.HTTPError, TimeoutError) as error:
+            if not mutating:
+                raise transport_failure(error, "NZBGet") from error
             raise AdapterError(
-                FailureKind.UNCERTAIN if mutating else FailureKind.ROUTE,
-                "NZBGet submission outcome is unknown. Reconcile before submitting again."
-                if mutating
-                else "NZBGet could not be reached.",
+                FailureKind.UNCERTAIN,
+                "NZBGet submission outcome is unknown. Reconcile before submitting again.",
             ) from error
         if response.status_code in {401, 403}:
             raise AdapterError(FailureKind.AUTHENTICATION, "NZBGet rejected the credentials.")

@@ -65,7 +65,7 @@ jobs:
       - name: Unit and contract tests
         timeout-minutes: 5
         run: >-
-          uv run pytest tests/unit tests/contracts -q -n 2
+          uv run pytest tests/unit tests/contracts tests/corpus -q -n 2
           --timeout=120 --timeout-method=thread --max-worker-restart=0
           --durations=20 --junitxml=test-results/backend-checks.xml
       - uses: actions/upload-artifact@v4

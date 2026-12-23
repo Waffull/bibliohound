@@ -5,6 +5,17 @@ import { Link } from "react-router-dom";
 import { api, result } from "../api/client";
 import { Loading, Notice } from "../components";
 import DownloadRepair from "./DownloadRepair";
+import { downloadNames, requestNames, stepNames } from "../statusNames";
+
+/** A transfer's own state, by the name its request shows. */
+const downloadState = (state: string) =>
+  ({
+    queued: stepNames.queued,
+    preflight: stepNames.queued,
+    held: requestNames.stuck,
+    uncertain: requestNames.stuck,
+    cancelled: downloadNames.cancelled,
+  })[state] ?? requestNames.downloading;
 
 export default function Downloads({ canManage }: { canManage: boolean }) {
   const cache = useQueryClient();
@@ -134,7 +145,7 @@ export default function Downloads({ canManage }: { canManage: boolean }) {
                             )}
                             <p>
                               {member.fulfillment?.available_now
-                                ? "Confirmed in your library"
+                                ? requestNames.library
                                 : member.message}
                             </p>
                           </li>
@@ -146,7 +157,7 @@ export default function Downloads({ canManage }: { canManage: boolean }) {
                         <strong>
                           {continuation.state === "held" ||
                           continuation.state === "attention"
-                            ? "Additional books need attention: "
+                            ? `Additional books · ${requestNames.review}: `
                             : "Additional books: "}
                         </strong>
                         {continuation.message}
@@ -158,7 +169,7 @@ export default function Downloads({ canManage }: { canManage: boolean }) {
                           ? item.fulfillment.basis === "imported"
                             ? "Imported and confirmed in your library."
                             : "Request satisfied by a book already available in your library."
-                          : "Previously fulfilled; current library availability needs attention."}
+                          : "Previously fulfilled; the library does not show the book now."}
                       </p>
                     )}
                     {item.progress !== null && item.progress !== undefined && (
@@ -218,10 +229,10 @@ export default function Downloads({ canManage }: { canManage: boolean }) {
                       item.members.every(
                         (member) => member.fulfillment?.available_now,
                       )
-                        ? "Available"
+                        ? requestNames.library
                         : item.state === "complete"
-                          ? "Downloaded"
-                          : item.state}
+                          ? downloadNames.downloaded
+                          : downloadState(item.state)}
                     </span>
                   </td>
                 </tr>

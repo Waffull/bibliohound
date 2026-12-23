@@ -435,6 +435,33 @@ async def test_prefixed_asin_duplicate_prevents_unique_recording_match(
     assert all(row["identifier_match"] for row in match["candidates"])
 
 
+async def test_calibre_asin_finds_the_catalog_edition(
+    client, admin, database, tmp_path, monkeypatch
+):
+    """#78: a MOBI-ASIN file and AMAZON_UK catalog key meet through SQL discovery."""
+    root = tmp_path.resolve()
+    epub(
+        root / "pack/book.epub",
+        metadata=(
+            '<package xmlns="http://www.idpf.org/2007/opf" '
+            'xmlns:opf="http://www.idpf.org/2007/opf"><metadata '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            "<dc:title>First Harbor</dc:title><dc:creator>Alex Morgan</dc:creator>"
+            "<dc:language>en</dc:language>"
+            '<dc:identifier opf:scheme="MOBI-ASIN">B00ABCDEFG</dc:identifier>'
+            '</metadata><manifest><item id="chapter" href="chapter.xhtml" '
+            'media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="chapter"/></spine></package>'
+        ),
+    )
+    chosen = await edition(database, identifiers={"amazon_uk": "b00abcdefg"})
+    inspection, grouping = await ready_inspection(client, monkeypatch, root)
+    match = (await matches(client, (inspection, grouping)))["items"][0]
+    assert match["status"] == "matched", match
+    assert match["selected_version_id"] == str(chosen["version"])
+    assert match["candidates"][0]["identifier_match"]
+
+
 async def test_edition_label_still_matches_an_edition_of_the_same_format(
     client, admin, database, tmp_path, monkeypatch
 ):

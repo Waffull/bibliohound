@@ -5,8 +5,15 @@ import { Link } from "react-router-dom";
 import { api, result, type Auth } from "../api/client";
 import { canStartDownload } from "../permissions";
 import { Notice } from "../components";
+import { QUICK_ADD_AUDIOBOOKS } from "../quickAddMedia";
 import { randomUUID } from "../randomUUID";
 import QuickAddStatus from "./QuickAddStatus";
+import {
+  problemNames,
+  requestNames,
+  requestStatusName,
+  stepNames,
+} from "../statusNames";
 
 type Mode = "both" | "ebook" | "audio" | undefined;
 const MISSING_MEDIA = "Choose media to request or set a default";
@@ -45,8 +52,11 @@ export default function QuickAdd({
   const grants = session?.user.permissions;
   const role = session?.user.role;
   const ebookDownload = canStartDownload(grants, role, "ebook");
-  const audioDownload = canStartDownload(grants, role, "audio");
-  const eitherDownload = canStartDownload(grants, role);
+  const audioDownload =
+    QUICK_ADD_AUDIOBOOKS && canStartDownload(grants, role, "audio");
+  const eitherDownload = QUICK_ADD_AUDIOBOOKS
+    ? canStartDownload(grants, role)
+    : ebookDownload;
   const [engaged, setEngaged] = useState(!coverFormats);
   const menu = useRef<HTMLDetailsElement>(null);
   const stopWatching = useRef<(() => void) | null>(null);
@@ -67,7 +77,7 @@ export default function QuickAdd({
   const [resolvedId, setResolvedId] = useState(workId);
   const id = workId || resolvedId;
   const command = useRef({ mode: undefined as Mode, key: randomUUID() });
-  const defaults = useQuery({
+  const preferences = {
     queryKey: ["quick-add-defaults"],
     queryFn: async () =>
       result(
@@ -75,6 +85,9 @@ export default function QuickAdd({
           params: { path: { scope: "personal" } },
         }),
       ),
+  };
+  const defaults = useQuery({
+    ...preferences,
     enabled: engaged,
     staleTime: coverFormats ? 60_000 : 0,
   });
@@ -99,7 +112,18 @@ export default function QuickAdd({
     },
   });
   const add = useMutation({
-    mutationFn: async (mode: Mode) => {
+    mutationFn: async (chosen: Mode) => {
+      let mode = chosen;
+      if (!mode && !QUICK_ADD_AUDIOBOOKS) {
+        // The saved preference may include audiobooks, so the format is always sent. A
+        // reader without a preference is still asked to set one.
+        if (!defaults.isSuccess) {
+          const saved = await cache.fetchQuery(preferences).catch(() => null);
+          if (saved && saved.effective.desired_media == null)
+            throw new Error(MISSING_MEDIA);
+        }
+        mode = "ebook";
+      }
       if (command.current.mode !== mode)
         command.current = { mode, key: randomUUID() };
       const work = id || (await resolveWork!());
@@ -146,7 +170,9 @@ export default function QuickAdd({
         ? "Starting ebook request…"
         : add.variables === "both"
           ? "Starting ebook and audiobook request…"
-          : "Starting your request…"
+          : QUICK_ADD_AUDIOBOOKS
+            ? "Starting your request…"
+            : "Starting ebook request…"
     : undefined;
   const coverStatus = starting
     ? "Starting…"
@@ -154,19 +180,23 @@ export default function QuickAdd({
       ? "Retry needed"
       : status.data?.status === "completed"
         ? status.data.message.startsWith("Already available")
-          ? "Available"
-          : "Queued"
+          ? requestNames.library
+          : stepNames.queued
         : status.data?.status === "held"
-          ? "Needs review"
+          ? requestStatusName(status.data.request_status ?? "review")
           : status.data?.status === "failed"
-            ? "Failed"
+            ? problemNames.failed
             : status.data?.status === "cancelled"
-              ? "Cancelled"
+              ? requestNames.withdrawn
               : "Searching…";
+  // Only administrators choose a release by hand (2026-12-14).
   const coverNeedsReview =
-    !!status.data && ["held", "failed"].includes(status.data.status);
-  const label =
-    preference === "audio"
+    role === "admin" &&
+    !!status.data &&
+    ["held", "failed"].includes(status.data.status);
+  const label = !QUICK_ADD_AUDIOBOOKS
+    ? "Ebook"
+    : preference === "audio"
       ? "Audiobook"
       : preference === "ebook"
         ? "Ebook"
@@ -199,7 +229,11 @@ export default function QuickAdd({
       >
         <button
           type="button"
-          aria-label="Quick add from cover"
+          aria-label={
+            QUICK_ADD_AUDIOBOOKS
+              ? "Quick add from cover"
+              : "Quick add ebook from cover"
+          }
           className="primary"
           disabled={busy || !eitherDownload}
           onClick={() => choose(undefined)}
@@ -212,39 +246,49 @@ export default function QuickAdd({
           }
         >
           <Download size={16} aria-hidden="true" />
-          {busy ? "Adding…" : actionLabel}
+          {busy
+            ? "Adding…"
+            : QUICK_ADD_AUDIOBOOKS
+              ? actionLabel
+              : `${actionLabel} ebook`}
         </button>
         <div className="cover-quick-formats">
           <button
             type="button"
             disabled={busy || coverFormats.ebook || !ebookDownload}
             aria-label={
-              coverFormats.ebook ? "Ebook already in library" : "Download ebook"
+              coverFormats.ebook
+                ? `Ebook: ${requestNames.library}`
+                : "Download ebook"
             }
             title={
-              coverFormats.ebook ? "Ebook already in library" : "Download ebook"
+              coverFormats.ebook
+                ? `Ebook: ${requestNames.library}`
+                : "Download ebook"
             }
             onClick={() => choose("ebook")}
           >
             <BookOpen size={18} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            disabled={busy || coverFormats.audio || !audioDownload}
-            aria-label={
-              coverFormats.audio
-                ? "Audiobook already in library"
-                : "Download audiobook"
-            }
-            title={
-              coverFormats.audio
-                ? "Audiobook already in library"
-                : "Download audiobook"
-            }
-            onClick={() => choose("audio")}
-          >
-            <Headphones size={18} aria-hidden="true" />
-          </button>
+          {QUICK_ADD_AUDIOBOOKS && (
+            <button
+              type="button"
+              disabled={busy || coverFormats.audio || !audioDownload}
+              aria-label={
+                coverFormats.audio
+                  ? `Audiobook: ${requestNames.library}`
+                  : "Download audiobook"
+              }
+              title={
+                coverFormats.audio
+                  ? `Audiobook: ${requestNames.library}`
+                  : "Download audiobook"
+              }
+              onClick={() => choose("audio")}
+            >
+              <Headphones size={18} aria-hidden="true" />
+            </button>
+          )}
         </div>
         {missingPreference && <PreferencePrompt cover />}
         {(starting || feedbackError || (engaged && status.data)) &&
@@ -316,24 +360,28 @@ export default function QuickAdd({
             <ChevronDown size={16} />
           </summary>
           <div className="quick-add-options">
-            <button
-              disabled={busy || !eitherDownload}
-              onClick={() => choose("both")}
-            >
-              Both
-            </button>
+            {QUICK_ADD_AUDIOBOOKS && (
+              <button
+                disabled={busy || !eitherDownload}
+                onClick={() => choose("both")}
+              >
+                Both
+              </button>
+            )}
             <button
               disabled={busy || !ebookDownload}
               onClick={() => choose("ebook")}
             >
               Ebook
             </button>
-            <button
-              disabled={busy || !audioDownload}
-              onClick={() => choose("audio")}
-            >
-              Audiobook
-            </button>
+            {QUICK_ADD_AUDIOBOOKS && (
+              <button
+                disabled={busy || !audioDownload}
+                onClick={() => choose("audio")}
+              >
+                Audiobook
+              </button>
+            )}
             <small>Uses your saved format priorities.</small>
           </div>
         </details>

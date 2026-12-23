@@ -47,6 +47,7 @@ import {
   useCollections,
 } from "../components/DiscoveryCollections";
 import ReleaseCalendar, { UpcomingShelf } from "./ReleaseCalendar";
+import { requestNames } from "../statusNames";
 
 const views = [
   ["home", "For you"],
@@ -717,7 +718,7 @@ function Browse() {
           aria-pressed={owned}
           onClick={() => change("owned", owned ? "" : "1")}
         >
-          <Check size={15} /> In library
+          <Check size={15} /> {requestNames.library}
         </button>
         <form
           className="explore-filter-search"
@@ -903,7 +904,7 @@ function CollectionPage({ id, canEdit }: { id: string; canEdit: boolean }) {
           <p className="explore-footnote">
             {c.kind === "listopia"
               ? "Books load from Goodreads as you scroll."
-              : `Verified ${new Date(c.updated_at).toLocaleDateString()} · ${c.refresh_mode === "app-update" ? "Official award facts are updated with Dewarr releases." : "Collections refresh daily while followed."}`}
+              : `Verified ${new Date(c.updated_at).toLocaleDateString()} · ${c.refresh_mode === "app-update" ? "Official award facts are updated with BiblioHound releases." : "Collections refresh daily while followed."}`}
           </p>
         </>
       )}

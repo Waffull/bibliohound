@@ -111,7 +111,7 @@ test("activity requests preserve independent reasons and route missing media to 
     if (!["GET", "HEAD", "OPTIONS"].includes(request.method()))
       writes.push(request.url());
   });
-  await page.getByRole("link", { name: "Requests", exact: true }).click();
+  await page.goto("/requests");
   const requests = page.getByRole("region", {
     name: "Requests",
     exact: true,
@@ -136,14 +136,14 @@ test("activity requests preserve independent reasons and route missing media to 
   await expect(card).toContainText("Effective request scope");
   await card.getByText("Request preferences", { exact: true }).click();
   expect(writes).toEqual([]);
-  await card.getByRole("link", { name: "Choose release", exact: true }).click();
+  await card.getByRole("link", { name: "Browse sources", exact: true }).click();
   await expect(page).toHaveURL(
     new RegExp(`request=${saved.request.id}&slot=audio`),
   );
   await expect(
     page.getByRole("region", { name: "Book download sources" }),
   ).toBeVisible();
-  await page.getByRole("link", { name: "Requests", exact: true }).click();
+  await page.goto("/requests");
   await requests.locator("tbody").last().scrollIntoViewIfNeeded();
   await expect(card).toBeVisible();
   await page.screenshot({
@@ -177,7 +177,7 @@ test("activity requests preserve independent reasons and route missing media to 
     card.getByText("Your request · Withdrawn", { exact: true }),
   ).toBeVisible();
   await expect(
-    card.getByRole("link", { name: "Choose release", exact: true }),
+    card.getByRole("link", { name: "Browse sources", exact: true }),
   ).toBeVisible();
   await card
     .getByRole("button", {
@@ -190,15 +190,20 @@ test("activity requests preserve independent reasons and route missing media to 
     .getByRole("button", { name: "Withdraw request", exact: true })
     .click();
   await expect(card).toHaveCount(0);
-  await page.getByRole("link", { name: "Withdrawn", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Request filters" })
+    .getByRole("link", { name: "Withdrawn", exact: true })
+    .click();
   await expect(
-    page.getByRole("link", { name: "Withdrawn", exact: true }),
+    page
+      .getByRole("navigation", { name: "Request filters" })
+      .getByRole("link", { name: "Withdrawn", exact: true }),
   ).toHaveAttribute("aria-current", "page");
   await requests.locator("tbody").last().scrollIntoViewIfNeeded();
   await expect(card).toContainText("Audiobook");
   await expect(card.getByText("Withdrawn", { exact: true })).toBeVisible();
   await expect(
-    card.getByRole("link", { name: "Choose release", exact: true }),
+    card.getByRole("link", { name: "Browse sources", exact: true }),
   ).toHaveCount(0);
   await card
     .getByRole("link", { name: "Activity Journey Alpha", exact: true })
@@ -209,9 +214,11 @@ test("activity requests preserve independent reasons and route missing media to 
   await expect(
     page.getByRole("region", { name: "Quick add progress" }),
   ).toHaveCount(0);
-  await page.getByRole("button", { name: "Menu", exact: true }).click();
-  await page.getByRole("link", { name: "Requests", exact: true }).click();
-  await page.getByRole("link", { name: "Withdrawn", exact: true }).click();
+  await page.goto("/requests");
+  await page
+    .getByRole("navigation", { name: "Request filters" })
+    .getByRole("link", { name: "Withdrawn", exact: true })
+    .click();
   await expect(card).toBeVisible();
   await page.route("**/api/requests?*", (route) =>
     route.fulfill({
@@ -241,12 +248,10 @@ test("activity requests preserve independent reasons and route missing media to 
   ).toBe(inventory.total);
   await page.setViewportSize({ width: 1440, height: 1000 });
   const filters = page.getByRole("navigation", { name: "Request filters" });
-  const filterPositions = await filters
-    .getByRole("link")
-    .evaluateAll((links) =>
-      links.map((link) => link.getBoundingClientRect().top),
-    );
-  expect(new Set(filterPositions).size).toBe(1);
+  // Ten lists may need two rows; every one of them stays in view.
+  expect(
+    await filters.evaluate((node) => node.scrollWidth - node.clientWidth),
+  ).toBe(0);
   await filters.getByRole("link", { name: "Downloading", exact: true }).click();
   await expect(
     filters.getByRole("link", { name: "Downloading", exact: true }),

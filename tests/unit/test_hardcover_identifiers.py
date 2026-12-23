@@ -1,7 +1,7 @@
 import pytest
 
 from app.adapters.contracts import AdapterError
-from app.adapters.hardcover_identifiers import HC_IDENTIFIERS, HC_TITLE, search, title_search
+from app.adapters.hardcover_identifiers import HC_IDENTIFIERS, search, title_prefix_page
 
 
 async def test_identifier_lookup_expands_isbn_forms_and_keeps_edition_evidence():
@@ -38,11 +38,20 @@ async def test_identifier_book_mismatch_rejected():
         await search(query, [("isbn", "9780306406157")])
 
 
-async def test_title_lookup_escapes_wildcards_and_reports_truncation():
-    async def query(document, variables):
-        assert document == HC_TITLE
-        assert variables["title"] == "100\\%\\_complete%"
-        return {"books": [{"id": i, "title": "A book"} for i in range(1, 22)]}
+def test_title_lookup_filters_search_results_by_title_prefix():
+    """T37: no ``_ilike`` (Hardcover answers it with 403); the search page is filtered."""
+    from types import SimpleNamespace
 
-    page = await title_search(query, "100%_complete")
-    assert page.has_more and len(page.items) == 20
+    from app.adapters.hardcover_identifiers import HC_IDENTIFIERS as identifiers_query
+
+    assert "_ilike" not in identifiers_query and "_like" not in identifiers_query
+    from app.adapters.catalog_types import BookData
+
+    page = SimpleNamespace(
+        items=[
+            BookData(provider="hardcover", external_id=f"hardcover:{i}", title=title)
+            for i, title in enumerate(["Magician: Apprentice", "The Last Magician", "magician"])
+        ]
+    )
+    titles = [item.title for item in title_prefix_page(page, "Magician").items]
+    assert titles == ["Magician: Apprentice", "magician"]

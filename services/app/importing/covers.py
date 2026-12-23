@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 
 from app.adapters.catalog_types import cover_url
+from app.adapters.http import user_agent
 from app.importing.cover_image import MAX_INPUT, MAX_OUTPUT
 from app.network_addresses import public_address
 
@@ -29,6 +30,10 @@ logging.getLogger("httpx").addFilter(_CoverLogFilter())
 
 class CoverError(ValueError):
     pass
+
+
+class CoverMissing(CoverError):
+    """The cover service answered that this image does not exist (not a transient failure)."""
 
 
 def archive_member(value):
@@ -110,7 +115,7 @@ async def download_cover(url, *, transport=None, resolver=public_addresses):
                 headers={
                     "Accept": "image/jpeg,image/png,image/webp",
                     "Accept-Encoding": "identity",
-                    "User-Agent": "BookSearch/0.1 (catalog cover export)",
+                    "User-Agent": user_agent(),
                 },
             ) as client,
         ):
@@ -152,6 +157,8 @@ async def download_cover(url, *, transport=None, resolver=public_addresses):
                         validated_url(next_url, member=member)
                         url = next_url
                         continue
+                    if response.status_code in {404, 410}:
+                        raise CoverMissing("The cover service has no image at this address")
                     if response.status_code != 200:
                         raise CoverError("The cover service did not return an available image")
                     if response.headers.get("content-encoding", "identity").lower() not in {

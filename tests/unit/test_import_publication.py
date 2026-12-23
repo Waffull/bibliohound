@@ -1089,3 +1089,54 @@ def test_staging_rebind_preserves_unrecognized_or_conflicting_files(specificatio
     assert {file.name: file.read_bytes() for file in stage.iterdir()} == before
     assert not (spec.destination_root / spec.folder).exists()
     assert json.loads(journal.read_text())["stage_identity"] == receipt["stage_identity"]
+
+
+def test_loose_file_imports_after_its_shared_folder_changes_or_is_replaced(file_spec):
+    """The category folder around a loose download belongs to every download in it.
+
+    Other downloads landing there, or the folder being recreated, must not hold the
+    import: the file's own identity and bytes are what the copy step protects.
+    """
+    selected = file_spec.source_root / file_spec.source_relative
+    epub(selected.parent / "Pierce Brown - Red Rising.epub", title="Another download")
+    if selected.parent != file_spec.source_root:
+        moved = selected.parent.with_name("category-old")
+        selected.parent.rename(moved)
+        selected.parent.mkdir()
+        (moved / selected.name).rename(selected)  # Same inode, same bytes.
+    assert publish_item(file_spec)["state"] == "published"
+    published = file_spec.destination_root / file_spec.folder / "First Harbor.epub"
+    assert published.read_bytes() == selected.read_bytes()
+
+
+def remounted(spec):
+    """The same spec as recorded before a remount: every device number differs."""
+    document = spec.model_dump(mode="json")
+    document["source_directory"] = {
+        **document["source_directory"],
+        "device": document["source_directory"]["device"] + 1,
+    }
+    for file in document["files"]:
+        file["identity"] = {**file["identity"], "device": file["identity"]["device"] + 1}
+    return PublicationSpec.model_validate(document)
+
+
+def test_remounted_share_keeps_a_torrent_folder_identity(specification):
+    """NFS, SMB, FUSE and ZFS give a share a new device number at every mount."""
+    assert publish_item(remounted(specification))["state"] == "published"
+
+
+def test_remounted_share_keeps_a_loose_file_identity(file_spec):
+    assert publish_item(remounted(file_spec))["state"] == "published"
+
+
+def test_replaced_torrent_folder_is_still_held(specification):
+    """A torrent's own folder stays protected, with the values that changed."""
+    pack = specification.source_root / "pack"
+    pack.rename(pack.with_name("pack-old"))
+    pack.mkdir()
+    for file in pack.with_name("pack-old").iterdir():
+        file.rename(pack / file.name)  # Same files, different folder.
+    with pytest.raises(PublicationError, match=r"folder identity changed \(pack: inode \d+ -> "):
+        publish_item(specification)
+    assert not (specification.destination_root / specification.folder).exists()

@@ -120,7 +120,12 @@ async def test_private_queue_idempotency_and_original_owner_projection(
     assert assigned["inspection_id"] and not assigned["can_claim"]
     assert (await claim(review, row, "stale-review-key")).status_code == 409
     assert (await claim(review, assigned, "already-assigned-key")).status_code == 409
-    assert (await review.get(f"/api/acquisition/downloads/{completed}")).status_code == 404
+    # Fork #80 (f4ca4d3): any administrator may view another user's download (to Recheck
+    # it); the reviewer sees their own claim. The owner's projection below still does not
+    # (O-review-projection, 2026-12-17).
+    seen = await review.get(f"/api/acquisition/downloads/{completed}")
+    assert seen.status_code == 200, seen.text
+    assert seen.json()["inspection_id"] == assigned["inspection_id"]
     assert (await client.get(f"/api/acquisition/downloads/{completed}")).json()[
         "inspection_id"
     ] is None

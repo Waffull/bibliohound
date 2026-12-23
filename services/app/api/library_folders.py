@@ -327,11 +327,9 @@ async def choose(medium: Literal["ebook", "audio"], body: FolderInput, admin: Ad
         local,
         explicit,
         current or (shared_route.staging_root if shared_route else None),
-        inside_library=body.workflow == "library"
-        and (
-            integration.kind == "audiobookshelf"
-            or (integration.kind == "grimmory" and config.watcher_enabled is False)
-        ),
+        # T39: Grimmory's watcher stays on, whatever it reported once: staging for a
+        # Grimmory library is always beside it.
+        inside_library=body.workflow == "library" and integration.kind == "audiobookshelf",
     )
     pending = 0
     if current:

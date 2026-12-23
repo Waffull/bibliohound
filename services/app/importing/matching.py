@@ -16,7 +16,9 @@ from app.db.models import (
 )
 from app.domain.catalog_titles import display_title_sql
 from app.domain.identity import normalized
-from app.domain.title_matching import compatible_title, title_search_variants
+from app.domain.person_names import authors_agree, credits_request
+from app.domain.series_identity import title_with_extra_part
+from app.domain.title_matching import request_title_agrees, title_search_variants
 from app.domain.work_graph import canonical_work
 from app.importing.file_editions import FILE_EDITION_PROVIDER
 from app.importing.match_evidence import (
@@ -29,7 +31,7 @@ from app.importing.match_evidence import (
 from app.importing.naming import StrictModel, fingerprint
 from app.importing.versioning import version_revision
 
-MATCHER_VERSION = 8
+MATCHER_VERSION = 9
 MAX_CANDIDATES = 50
 
 
@@ -107,6 +109,30 @@ def usable_version():
     return or_(catalog, library, recorded)
 
 
+TITLE_AGREES = "Embedded title agrees"
+AUTHORS_AGREE = "Embedded authors agree"
+AUTHORS_SUBSET_IDENTIFIED = (
+    "Embedded authors name the requested book's first author, or another of its authors "
+    "with this edition's identifier"
+)
+PENDING_REVIEW_WAIVED = (
+    "A pending catalog metadata review does not block this file: "
+    "its edition identifier, title and authors agree"
+)
+
+
+def pending_review_waived(matches, group_id, version_id) -> bool:
+    """True when a frozen match for this group waived the pending catalog review."""
+    match = (matches or {}).get(str(group_id)) or {}
+    return any(
+        str(candidate.get("version_id")) == str(version_id)
+        and candidate.get("identifier_match")
+        and PENDING_REVIEW_WAIVED in (candidate.get("reasons") or [])
+        and not candidate.get("conflicts")
+        for candidate in match.get("candidates") or []
+    )
+
+
 def candidate_evidence(facts, version, origin, work, needs_review, *, request_match=None):
     expected_ids = {(item.namespace, item.value) for item in facts.identifiers}
     ids = catalog_identifiers(version.identifiers)
@@ -114,7 +140,15 @@ def candidate_evidence(facts, version, origin, work, needs_review, *, request_ma
     conflicts, reasons = [], []
     if shared:
         reasons.append("Embedded edition identifier matches")
-    if expected_ids and not expected_ids <= ids:
+    unsupported = expected_ids - ids
+    if any(namespace == "isbn" for namespace, _ in shared) and not any(
+        namespace == "asin" for namespace, _ in ids
+    ):
+        # T15-3 (2026-12-16): once the ISBN names this edition, an ASIN the catalog
+        # does not list is a retail listing id, not a different edition. A catalog ASIN that
+        # differs, or an ISBN the catalog lacks, still conflicts.
+        unsupported = {item for item in unsupported if item[0] != "asin"}
+    if unsupported:
         conflicts.append("Catalog identifiers do not support all embedded assertions")
     if facts.titles and all(
         (
@@ -123,21 +157,44 @@ def candidate_evidence(facts, version, origin, work, needs_review, *, request_ma
             and title in request_match.titles
         )
         or any(
-            compatible_title(title, expected, identified=bool(shared))
+            request_title_agrees(title, expected, identified=bool(shared))
+            # Item 5: the complete title plus series labels or an alternate title
+            # ("We Are Legion (We Are Bob) (Bobiverse 1)"); a shared identifier
+            # already names this edition, so a bare series label needs no saved series.
+            or title_with_extra_part(title, {"title": expected}, identified=bool(shared))
+            is not None
             for expected in (origin.title, work.title, version.title)
+            if expected
         )
         for title in facts.titles
     ):
-        reasons.append("Embedded title agrees")
+        reasons.append(TITLE_AGREES)
     else:
         conflicts.append("Embedded title is missing or differs")
-    credits = {
-        tuple(sorted(normalized(author) for author in entry.authors))
-        for entry in (origin, work)
-        if entry.authors
-    }
-    if facts.authors and all(tuple(names) in credits for names in facts.authors):
-        reasons.append("Embedded authors agree")
+    # Every catalog author credited, in any written form; extra people (an introduction,
+    # an editor, an illustrator) do not make it another book.
+    credits = [entry.authors for entry in (origin, work) if entry.authors]
+    if facts.authors and all(
+        any(authors_agree(expected, list(names), allow_extra=True) for expected in credits)
+        for names in facts.authors
+    ):
+        reasons.append(AUTHORS_AGREE)
+    elif (
+        TITLE_AGREES in reasons
+        and facts.authors
+        and all(
+            any(
+                credits_request(expected, list(names), identified=bool(shared))
+                for expected in credits
+            )
+            for names in facts.authors
+        )
+    ):
+        # T25-1 (2026-12-19; replaces the 2026-12-09 every-requested-author rule and
+        # widens T15-4): a co-written book's file credits only some catalog authors. It is
+        # still the book when the title agrees and the credited author is the catalog's
+        # first-listed author, or the file's edition identifier names this edition.
+        reasons.append(AUTHORS_SUBSET_IDENTIFIED)
     else:
         conflicts.append("Embedded authors are missing or differ")
     language = version.language or origin.language or work.language
@@ -158,7 +215,13 @@ def candidate_evidence(facts, version, origin, work, needs_review, *, request_ma
         else:
             reasons.append("Narrator agrees")
     if needs_review:
-        conflicts.append("Resolve this catalog version's pending metadata conflict")
+        # A pending catalog refresh is about the catalog record, not this file. When the
+        # file names this edition by identifier and its title and authors agree, the file
+        # is this edition and imports under its current identity (2026-12-14).
+        if shared and TITLE_AGREES in reasons and AUTHORS_AGREE in reasons:
+            reasons.append(PENDING_REVIEW_WAIVED)
+        else:
+            conflicts.append("Resolve this catalog version's pending metadata conflict")
     if origin.metadata_fields.get("identity_rejected") or work.metadata_fields.get(
         "identity_rejected"
     ):

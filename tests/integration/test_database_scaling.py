@@ -207,7 +207,7 @@ async def test_followed_list_projection_ignores_unrelated_catalog(
     assert [work["id"] for work in card["books"]] == [str(outside.id), *ids[1:]]
 
 
-async def test_review_counts_share_one_asset_scan_and_preserve_overlaps(database, tmp_path):
+async def test_review_counts_share_one_asset_scan_and_add_up(database, tmp_path):
     from app.domain.library_review import review_counts
 
     cases = [
@@ -278,10 +278,11 @@ async def test_review_counts_share_one_asset_scan_and_preserve_overlaps(database
             elapsed = time.perf_counter() - started
             event.remove(engine, "before_cursor_execute", count)
         assert observed == {
-            "total": 2002,
-            "needs_matching": 1500,
+            # Each item in one tab: the three add up to the total (T44.1).
+            "total": 2502,
+            "needs_matching": 1000,
             "read_issues": 1002,
-            "details": 1000,
+            "details": 500,
         }
         assert await review_counts(db, []) == {
             "total": 0,

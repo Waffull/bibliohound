@@ -273,7 +273,7 @@ test("tracked lists remain manageable when account discovery fails", async ({
   const hardcover = page.getByRole("region", { name: "Hardcover connection" });
   await hardcover.locator(".reading-connection > summary").click();
   await expect(
-    hardcover.getByText("Needs attention", { exact: true }),
+    hardcover.getByText("Update failed", { exact: true }),
   ).toBeVisible();
   await expect(
     hardcover.getByRole("button", { name: "Pause tracking Weekend reading" }),

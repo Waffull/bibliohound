@@ -151,7 +151,12 @@ async def asset_state(db, asset, link, *, coverage=None):
     }
 
 
-async def correct_asset(db, actor_id, asset_id, work_id, expected_revision=None, *, part=None):
+NO_CATALOG_MATCH = "no-catalog-match"
+
+
+async def correct_asset(
+    db, actor_id, asset_id, work_id, expected_revision=None, *, part=None, dismiss=False
+):
     """``part`` is (N, M), False for the whole book, or None to read it from the title."""
     asset, link = await asset_target(db, asset_id, lock=True)
     before = await asset_state(db, asset, link)
@@ -211,6 +216,12 @@ async def correct_asset(db, actor_id, asset_id, work_id, expected_revision=None,
                 part_total=total,
             )
         )
+    elif dismiss:
+        # T43: "No catalog match" - the item is not a catalog book
+        # (a sampler, a part of a set); it leaves Library review and the sync keeps it so.
+        asset.version_id, asset.full_content = None, False
+        asset.match_status = link.match_status = NO_CATALOG_MATCH
+        link.version_id = None
     else:
         asset.version_id, asset.full_content, asset.match_status = None, False, "needs-review"
         link.version_id, link.match_status = None, "unmatched"
@@ -226,6 +237,8 @@ async def correct_asset(db, actor_id, asset_id, work_id, expected_revision=None,
         await asset_state(db, asset, link),
         f"Matched library item to {work.title}"
         if work
+        else "Marked the library item: no catalog match"
+        if dismiss
         else "Removed the library item's book match",
     )
 

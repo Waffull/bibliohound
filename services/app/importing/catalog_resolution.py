@@ -28,8 +28,10 @@ from app.domain.catalog_network import CatalogGateway
 from app.domain.catalog_titles import identity_authors, parse_title_labels
 from app.domain.hardcover_matching import MatchEvidence as BookEvidence
 from app.domain.hardcover_matching import compatible
-from app.domain.identity import normalized, work_key
+from app.domain.identity import work_key
 from app.domain.operations import transaction_lock
+from app.domain.person_names import credits_request
+from app.domain.series_identity import title_with_extra_part
 from app.domain.title_matching import compatible_title
 from app.domain.work_graph import canonical_work, family_ids, graph_lock
 from app.importing.grouping import current_grouping
@@ -118,6 +120,9 @@ async def pending(db, row):
     )
     if job_status in {"todo", "doing"}:
         return True
+    from app.importing.hold_reasons import quiet_operation
+
+    await quiet_operation(db, operation.id)
     operation.status = "failed"
     operation.message = "Catalog resolution stopped; use administrator file review"
     return False
@@ -145,8 +150,14 @@ async def schedule(db, row, matches):
     facts = match.evidence
     if (
         not facts.titles
-        or not all(compatible_title(title, work.title) for title in facts.titles)
-        or (facts.authors != [sorted(normalized(name) for name in work.authors)])
+        or not all(
+            # Items 6/11: the same title rule as the linked download.
+            compatible_title(title, work.title)
+            or title_with_extra_part(title, {"title": work.title}) is not None
+            for title in facts.titles
+        )
+        or not facts.authors
+        or not all(credits_request(work.authors, names) for names in facts.authors)
     ):
         return False
     inspection = await db.get(DownloadInspection, row.inspection_id)
@@ -429,7 +440,16 @@ async def resolve(operation_id):
                 "needs-review",
                 "Catalog lookup authority or identity changed; review this import",
             )
+        if status in {"failed", "needs-review"}:
+            from app.importing.hold_reasons import quiet_operation
+
+            # The automatic import's own hold reports this lookup (one notification).
+            await quiet_operation(db, operation.id)
         operation.status, operation.message = status, message
+        if failure is not None and status == "failed":
+            from app.importing.hold_reasons import error_summary
+
+            operation.payload = {**operation.payload, "error": error_summary(failure)}
         if status in TERMINAL:
             await resume(db, row)
     if failure and status == "retrying":

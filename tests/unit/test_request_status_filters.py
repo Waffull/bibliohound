@@ -1,6 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.api.requests import _chip, _matches_card, projection_page
+from app.status_names import status_name
 
 
 def _card(**target):
@@ -12,6 +15,7 @@ def _card(**target):
                 message=target.pop("message", ""),
                 attempt_state=target.pop("attempt_state", None),
                 next_action=target.pop("next_action", "none"),
+                _download_needs_admin=target.pop("needs_admin", False),
                 **target,
             )
         ],
@@ -20,7 +24,7 @@ def _card(**target):
 
 def test_downloading_filter_drops_a_copy_the_chip_already_calls_in_library():
     card = _card(state="satisfied", attempt_state="complete")
-    assert _chip(card, card.targets[0]) == "in-library"
+    assert _chip(card, card.targets[0]) == "library"
     assert not _matches_card(card, "downloading")
     assert _matches_card(card, "library")
 
@@ -64,3 +68,41 @@ def test_held_import_is_review_instead_of_forever_importing():
     assert _chip(card, card.targets[0]) == "review"
     assert _matches_card(card, "review")
     assert not _matches_card(card, "downloading")
+
+
+def test_a_download_only_an_admin_can_continue_is_stuck_not_in_download_review():
+    card = _card(state="wanted", attempt_state="held", needs_admin=True)
+    assert _matches_card(card, "stuck")
+    assert not _matches_card(card, "review")
+    assert _matches_card(card, "attention")
+
+
+@pytest.mark.parametrize(
+    "target, status",
+    [
+        ({"state": "wanted", "attempt_state": "queued"}, "queued"),
+        ({"state": "wanted", "attempt_state": "preflight"}, "queued"),
+        ({"state": "wanted", "attempt_state": "uncertain"}, "downloading"),
+        ({"state": "wanted", "attempt_state": "uncertain", "needs_admin": True}, "stuck"),
+        ({"state": "satisfied", "attempt_state": "held", "needs_admin": True}, "library"),
+        ({"state": "paused"}, "stuck"),
+        ({"state": "wanted", "selection_status": "waiting"}, "waiting"),
+        ({"state": "wanted", "selection_status": "waiting-release"}, "waiting"),
+        ({"state": "wanted", "selection_status": "held"}, "review"),
+        ({"state": "wanted", "selection_status": "failed"}, "not-started"),
+        ({"state": "wanted", "selection_status": "running"}, "preparing"),
+        ({"state": "wanted", "selection_status": "searching"}, "searching"),
+        ({"state": "wanted", "selection_status": "scheduled"}, "request-queued"),
+        ({"state": "paused", "message": "Pending"}, "pending"),
+        # Stored on the target by a build before test.44.1.
+        ({"state": "paused", "message": "Waiting for approval"}, "pending"),
+        ({"state": "wanted"}, "wanted"),
+        ({"state": "cancelled"}, "withdrawn"),
+    ],
+)
+def test_the_chip_and_the_admin_line_are_one_status_from_the_shared_list(target, status):
+    card = _card(**target)
+    assert _chip(card, card.targets[0]) == status
+    assert status_name(status)
+    lines = [line for line in ("review", "waiting", "stuck") if _matches_card(card, line)]
+    assert lines == ([status] if status in {"review", "waiting", "stuck"} else [])

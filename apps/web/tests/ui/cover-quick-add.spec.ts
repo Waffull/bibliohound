@@ -107,41 +107,51 @@ test("cover shortcuts acquire missing formats without navigating, including prov
   // An explicitly selected edition still gets its library image first.
   expect(libraryCoverReads).toEqual(["/api/catalog/works/complete/cover"]);
   await expect(
-    missing.getByRole("button", { name: "Quick add from cover" }),
+    missing.getByRole("button", { name: "Quick add ebook from cover" }),
   ).toBeHidden();
   await missing.hover();
   await expect(
     missing.getByRole("button", { name: "Download ebook", exact: true }),
   ).toBeVisible();
   await expect(missing.locator(".cover-quick-add")).toHaveCSS("opacity", "1");
+  // The middle of the cover opens the book; the buttons are above it.
+  const cover = (await missing.locator(".book-cover").boundingBox())!;
+  for (const button of await missing.locator(".cover-quick-add button").all()) {
+    const box = (await button.boundingBox())!;
+    expect(box.y + box.height).toBeLessThan(cover.y + cover.height / 2);
+  }
   await page.screenshot({ path: testInfo.outputPath("cover-hover.png") });
-  await missing.getByRole("button", { name: "Quick add from cover" }).click();
+  await missing
+    .getByRole("button", { name: "Quick add ebook from cover" })
+    .click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0]).toEqual({ work_id: "missing", specification: {} });
+  // The saved preference is audiobooks or both; Quick add asks for the ebook only.
+  expect(writes[0]).toEqual({
+    work_id: "missing",
+    specification: { mode: "ebook" },
+  });
+  await expect(page.getByRole("button", { name: /audiobook/i })).toHaveCount(0);
+  // A format is drawn only when the library has it; nothing is drawn for a missing one.
+  await expect(missing.locator(".cover-format")).toHaveCount(0);
+  await expect(owned.locator(".cover-format")).toHaveCount(1);
+  await expect(owned.getByLabel("Ebook: In library")).toBeVisible();
+  await expect(complete.locator(".cover-format")).toHaveCount(2);
+  await expect(page.locator(".cover-format.is-missing")).toHaveCount(0);
   await expect(page).toHaveURL(/\/discover$/);
   await missing
     .getByRole("button", { name: "Download ebook", exact: true })
     .click();
   await expect.poll(() => writes.length).toBe(2);
   expect(writes[1].specification).toEqual({ mode: "ebook" });
-  await owned.getByRole("link").focus();
-  await expect(
-    owned.getByRole("button", { name: "Ebook already in library" }),
-  ).toBeDisabled();
-  await owned
-    .getByRole("button", { name: "Download audiobook", exact: true })
-    .click();
-  await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2]).toEqual({
-    work_id: "ebook-owned",
-    specification: { mode: "audio" },
-  });
+  // Only the audiobook is missing, and Quick add does not offer audiobooks yet.
+  await owned.hover();
+  await expect(owned.locator(".cover-quick-add")).toHaveCount(0);
   await complete.hover();
   await expect(complete.locator(".cover-quick-add")).toHaveCount(0);
   fail = true;
   await provider.hover();
   await provider
-    .getByRole("button", { name: "Download audiobook", exact: true })
+    .getByRole("button", { name: "Download ebook", exact: true })
     .click();
   await expect(provider.getByRole("alert")).toHaveText("Retry needed");
   await expect(provider.getByRole("alert")).toHaveAttribute(
@@ -151,10 +161,10 @@ test("cover shortcuts acquire missing formats without navigating, including prov
   fail = false;
   queued = true;
   await provider
-    .getByRole("button", { name: "Download audiobook", exact: true })
+    .getByRole("button", { name: "Download ebook", exact: true })
     .click();
   await expect(
-    provider.getByRole("button", { name: "Download audiobook", exact: true }),
+    provider.getByRole("button", { name: "Download ebook", exact: true }),
   ).toBeDisabled();
   await expect(provider.locator(".cover-quick-status")).toHaveText(
     "Searching…",
@@ -162,7 +172,7 @@ test("cover shortcuts acquire missing formats without navigating, including prov
   expect(imports).toHaveLength(1);
   expect(writes.at(-1)).toEqual({
     work_id: "imported",
-    specification: { mode: "audio" },
+    specification: { mode: "ebook" },
   });
   expect(await page.locator("a button").count()).toBe(0);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -243,7 +253,9 @@ test("cover quick add links to preferences when no default media is saved", asyn
     has: page.getByRole("heading", { name: "Unset preference", exact: true }),
   });
   await card.hover();
-  const quickAdd = card.getByRole("button", { name: "Quick add from cover" });
+  const quickAdd = card.getByRole("button", {
+    name: "Quick add ebook from cover",
+  });
   await expect(quickAdd).toHaveAttribute(
     "title",
     "Quick add preference not set",

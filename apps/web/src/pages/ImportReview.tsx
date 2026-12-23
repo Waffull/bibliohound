@@ -11,6 +11,7 @@ import { libraryRelativePath } from "../components/importPaths";
 import GroupingEditor from "../components/GroupingEditor";
 import ImportCollectionContents from "../components/ImportCollectionContents";
 import { randomUUID } from "../randomUUID";
+import { requestNames } from "../statusNames";
 
 type Group = components["schemas"]["InspectedGroup"];
 type Selection = components["schemas"]["GroupSelection"];
@@ -114,7 +115,7 @@ export default function ImportReview() {
       <div className="page-heading">
         <div>
           {!selectedId && <p className="eyebrow">Downloads</p>}
-          <h1>{selectedId ? "Download review" : "Completed downloads"}</h1>
+          <h1>{selectedId ? requestNames.review : "Completed downloads"}</h1>
           {!selectedId && (
             <p className="muted">
               Review downloads that need your attention, or import a local
@@ -136,7 +137,7 @@ export default function ImportReview() {
       {selectedId ? (
         selected.data?.download?.state === "complete" ? null : (
           <Link className="button" to="/requests?status=review">
-            Back to download review
+            Back to {requestNames.review}
           </Link>
         )
       ) : (
@@ -639,7 +640,7 @@ function Review({ inspection }: { inspection: Inspection }) {
           </Link>
           <p>
             {frozen.data.document.plan.expected_items} planned item folders ·{" "}
-            {frozen.data.document.plan.held_items} need attention
+            {frozen.data.document.plan.held_items} held back
           </p>
           <p className="notice">
             Recorded for review. Source revalidation, destination checks and
@@ -1123,7 +1124,7 @@ function GroupMatch({
                     {version.title || group.title} ·{" "}
                     {version.narrators.join(", ") || version.medium} ·{" "}
                     {version.publication_year || "Year unknown"}
-                    {version.owned ? " · Already in library" : ""}
+                    {version.owned ? ` · ${requestNames.library}` : ""}
                   </option>
                 ))}
             </select>

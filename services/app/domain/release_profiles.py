@@ -15,13 +15,15 @@ from app.domain import narrators
 from app.domain.catalog_titles import optional_subtitle_base, parse_title_labels
 from app.domain.indexer_labels import indexer_language, indexer_suffixes, label_language
 from app.domain.narrators import NarratorNames
+from app.domain.person_names import credits_request, same_person
+from app.domain.release_names import title_confirmed
 from app.domain.request_scope import ScopePreferences
 from app.domain.series_identity import (
     position_key,
     title_outside_series_note,
     title_outside_series_prefix,
 )
-from app.domain.title_matching import compatible_title
+from app.domain.title_matching import catalog_title_base, compatible_title, same_title_words
 from app.importing.naming import fingerprint
 
 FORMATS = {
@@ -349,6 +351,9 @@ class ReleaseAssessment(BaseModel):
     explanation: list[str]
     formats: list[str]
     source_origin: str
+    # T37 (test.36 item 4c): the book's series name (1) or name and number (2) in the
+    # release name ranks it higher among accepted releases.
+    series_evidence: int = 0
 
 
 # Release names carry labels anywhere: "Dark Age (1 of 3) [Dramatized Adaptation] [M4B]".
@@ -391,6 +396,76 @@ def identifier_values(value):
     )
 
 
+def _shares_author(names, work_authors):
+    """At least one release credit names a catalog author, in any written form."""
+    return any(
+        same_person(name, author)
+        for name in names
+        if name.strip()
+        for author in work_authors
+        if author.strip()
+    )
+
+
+# Only labels that never change which book it is: a year, "retail", "unabridged" or a
+# file format. Content labels such as "(summary)" stay and keep the title different.
+_HARMLESS = r"(?:(?:19|20)\d{2}|retail|unabridged|ebook|audiobook|m4b|mp3|epub|pdf|azw3|mobi|flac)"
+_TRAILING_LABELS = re.compile(
+    rf"\s*(?:\(\s*{_HARMLESS}\s*\)|\[\s*{_HARMLESS}\s*\])\s*$|\s+{_HARMLESS}\s*$", re.I
+)
+
+
+def _without_trailing_labels(value):
+    previous = None
+    while previous != value:
+        previous, value = value, _TRAILING_LABELS.sub("", value).strip()
+    return value
+
+
+def _same_name_order(author, credit):
+    """An inverted credit must carry the comma ("Doctorow, Cory", not "Doctorow Cory")."""
+    if "," in credit:
+        return True
+    last = normalized(author).split()[-1:]
+    return bool(last) and normalized(credit).split()[-1:] == last
+
+
+def _variant_title_authors(title, work):
+    """'Title - Author' or 'Author - Title' or 'Title by Author' in any written form.
+
+    The 0.9.3 variant rule (Dr/Doctor, numbers, Roman numerals, UK/US spelling,
+    articles, initials): the catalog title and one catalog author must both be named.
+    """
+    expected = {
+        work["title"],
+        parse_title_labels(work["title"]).title,
+        optional_subtitle_base(work["title"]),
+    } - {"", None}
+    pairs = []
+    for separator in (r"\s+[-–—]\s+", r"\s+by\s+"):
+        cuts = [match.span() for match in re.finditer(separator, title, re.I)]
+        for start, end in {cuts[0], cuts[-1]} if cuts else ():
+            left, right = title[:start], title[end:]
+            pairs.append((left, right))
+            if "by" not in separator:
+                pairs.append((right, left))
+    matched = set()
+    for name, credit in pairs:
+        name, credit = _without_trailing_labels(name), _without_trailing_labels(credit)
+        if not any(same_title_words(name, value) for value in expected):
+            continue
+        parts = [part.strip() for part in credit.split(",")]
+        # "Author", "Surname, Given" or "Author, Narrator": the first credit decides.
+        candidates = {credit, parts[0], ", ".join(parts[:2])} - {""}
+        for author in work["authors"]:
+            if author.strip() and any(
+                same_person(author, value) and _same_name_order(author, value)
+                for value in candidates
+            ):
+                matched.add(author)
+    return matched
+
+
 def indexer_title_authors(release, work):
     """An exact author/title pair can supply the missing structured indexer fields.
 
@@ -400,10 +475,7 @@ def indexer_title_authors(release, work):
     """
     if release.source not in {"prowlarr", "audiobookbay"}:
         return []
-    if release.authors and not (
-        {normalized(author) for author in release.authors}
-        & {normalized(author) for author in work["authors"]}
-    ):
+    if release.authors and not _shares_author(release.authors, work["authors"]):
         return []
     title = re.sub(
         rf"\[\s*(?:{'|'.join(sorted(FORMATS))})\s*\]|"
@@ -422,6 +494,8 @@ def indexer_title_authors(release, work):
     expected_titles = {
         normalized(parse_title_labels(work["title"]).title),
         normalized(optional_subtitle_base(work["title"])),
+        # Item 5: "We Are Legion (We Are Bob)" is also requested as "We Are Legion".
+        normalized(catalog_title_base(parse_title_labels(work["title"]).title) or ""),
     }
     authors = {}
     for value in work["authors"]:
@@ -465,10 +539,9 @@ def indexer_title_authors(release, work):
                 continue
             credit = normalized(tail.split(",")[0])
             bare = title_outside_series_note(head, work) or title_outside_series_prefix(head, work)
-            full_title = normalized(parse_title_labels(work["title"]).title)
             if credit in authors and (
                 normalized(head) in expected_titles
-                or (bare is not None and full_title and normalized(bare) == full_title)
+                or (bare is not None and normalized(bare) in expected_titles - {""})
             ):
                 matched.add(authors[credit])
     # "Series 5 - Author" omits the catalog subtitle. Accept it only when that
@@ -489,6 +562,17 @@ def indexer_title_authors(release, work):
             )
         ):
             matched.add(authors[credit])
+    if not matched and not re.search(r"\.(?:rar|zip|7z|par2)$", title, re.I):
+        matched |= _variant_title_authors(title, work)
+    if not matched and not re.search(r"\.(?:rar|zip|7z|par2)$", title, re.I):
+        # T24-1 (2026-12-19): any layout whose every part is the catalog title, a
+        # catalog author or a harmless label ("Author - [Series NN] - Title (epub)",
+        # "Title: Subtitle (Series) by Author YEAR [EPUB]").
+        from app.domain.release_names import read_name
+
+        reading = read_name(getattr(release, "raw_title", None) or release.title, work)
+        if reading.confirmed:
+            matched |= set(reading.authors)
     return sorted(matched)
 
 
@@ -502,7 +586,7 @@ def catalog_language_release(release, work):
     if release.source != "prowlarr" or (
         release.language and release.details.get("language_basis") != "release_title"
     ):
-        return release
+        return title_match_language(release, work)
     title = release.title
     titles = {
         normalized(parse_title_labels(work["title"]).title),
@@ -531,29 +615,138 @@ def catalog_language_release(release, work):
     details = {key: value for key, value in release.details.items() if key != "language_basis"}
     if language:
         details["language_basis"] = "release_title"
+    return title_match_language(
+        release.model_copy(update={"language": language, "details": details}), work
+    )
+
+
+def title_match_language(release, work):
+    """T36: a release name that names the catalog book (title and
+    author, in the catalog's language) with no foreign-language marker is evidence of the
+    catalog's language. The matcher refuses names with a language marker or foreign
+    function words, so an accepted name carries none. Structured languages stay
+    authoritative: this only fills a missing one."""
+    if release.language or not work or not work.get("title"):
+        return release
+    from app.domain import book_match as bm
+    from app.domain.book_identity import release_verdict
+
+    try:
+        verdict = release_verdict(release, work)
+    except Exception:  # noqa: BLE001 - evidence is optional; never break assessment
+        return release
+    if not verdict.accepted or verdict.title_span is None:
+        return release
+    context = work.get("match_context") or {}
+    language = bm.lang_code(work.get("language")) or context.get("language") or "en"
+    if work.get("catalog_language") and work["catalog_language"] != language:
+        return release  # the request wants another language than the catalog title's
+    seq = bm.tokens(release.title or release.raw_title or "")
+    a, b = verdict.title_span
+    if any(bm._LANG[w] != language for w in seq[:a] + seq[b:] if w in bm._LANG):
+        return release  # any other language named at all: no evidence either way
+    details = {**release.details, "language_basis": "catalog_title_match"}
     return release.model_copy(update={"language": language, "details": details})
+
+
+def identity_checks(release, work):
+    """T23-1: each part of the title and author check, for the replay's evidence list."""
+    release = catalog_language_release(release, work)
+    raw, part, _ = release_labels(getattr(release, "title", release.raw_title))
+    known = set().union(*(identifier_values(value) for value in work.get("identifiers") or []))
+    return {
+        "compared_title": raw,
+        "title_agrees": compatible_title(raw, work["title"]),
+        "series_label_agrees": bool(
+            title_outside_series_note(raw, work) or title_outside_series_prefix(raw, work)
+        ),
+        "shares_author": _shares_author(release.authors, work["authors"]),
+        "author_in_name": indexer_title_authors(release, work),
+        "same_edition": bool(known & identifier_values(getattr(release, "isbn", None))),
+        "part": part,
+        # T24 (replay): how the name reads, part by part.
+        **_name_reading(release, work),
+    }
+
+
+def _name_reading(release, work):
+    from app.domain.release_names import read_name
+
+    reading = read_name(getattr(release, "raw_title", None) or release.title, work)
+    return {
+        "author_text": reading.author_text,
+        "title_text": reading.title_text,
+        "name_why": reading.why,
+    }
 
 
 def assess_release(release, work, preferences, medium="all"):
     release = catalog_language_release(release, work)
     raw, part, dramatized = release_labels(getattr(release, "title", release.raw_title))
     title, expected = normalized(raw), normalized(parse_title_labels(work["title"]).title)
-    title_agrees = compatible_title(raw, work["title"])
-    authors = {normalized(a) for a in release.authors}
-    work_authors = {normalized(a) for a in work["authors"]}
+    shares_author = _shares_author(release.authors, work["authors"])
+    title_agrees = compatible_title(raw, work["title"]) or bool(
+        # T23-1 (2026-12-19): sources that credit the author separately (MAM)
+        # add the series to the title: "The Infinite Extent (Bobiverse, Book 6)". Only a
+        # label that agrees with the book's saved series and position is set aside.
+        shares_author
+        and (
+            title_outside_series_note(raw, work)
+            or title_outside_series_prefix(raw, work)
+            # T24-4: a series tag or subtitle, even with no saved series.
+            or title_confirmed(raw, work)
+        )
+    )
     known = set().union(*(identifier_values(value) for value in work.get("identifiers") or []))
     same_edition = bool(known & identifier_values(getattr(release, "isbn", None)))
     parsed_authors = indexer_title_authors(release, work)
+    # T25-1 (2026-12-19): with several catalog authors, a release crediting only
+    # some of them names the book when it credits the first-listed author or the edition's
+    # ISBN matches; any other co-author alone only makes it a possible match.
+    credits_book = not release.authors or credits_request(
+        work["authors"], release.authors, identified=same_edition
+    )
+    parsed_authors = (
+        parsed_authors
+        if credits_request(work["authors"], parsed_authors, identified=same_edition)
+        else []
+    )
     identity = (
         "corroborated"
-        if ((title_agrees or same_edition) and authors & work_authors) or parsed_authors
+        if ((title_agrees or same_edition) and shares_author and credits_book) or parsed_authors
         else "possible"
         if title_agrees or same_edition or (expected and expected in title)
         else "unmatched"
     )
-    if authors and work_authors and not authors & work_authors:
+    if (
+        any(a.strip() for a in release.authors)
+        and any(a.strip() for a in work["authors"])
+        and not shares_author
+    ):
         identity = "unmatched"
+    # T31 (matching redesign, 2026-12-20): the evidence-first matcher decides. It
+    # accepts the catalog title and a catalog author anywhere in the name (or the
+    # structured credits) under the author rule, ignoring the rest; its disqualifiers
+    # (another book, a series number, a collection, a part, another work, a title that
+    # runs on into another) refuse. Where it finds no title at all, the written-form
+    # checks above still apply ("Dr." for "Doctor", "Title, The").
+    from app.domain.book_identity import release_verdict
+
+    verdict = release_verdict(release, work)
+    disqualified = (
+        not verdict.accepted
+        and verdict.title_span is not None
+        and not verdict.reason.startswith("author:")
+    )
+    if verdict.accepted:
+        identity = "corroborated"
+    elif verdict.title_span is not None and identity == "corroborated":
+        # The matcher found the title and refused (a disqualifier or the author rule):
+        # the older checks no longer overrule it. They decide only where it found no title.
+        identity = "possible"
     blocked, review, explanation = [], [], []
+    if disqualified:
+        review.append(f"Name check: {verdict.reason}")
     if part:
         # A part is not the whole book, even when its title matches.
         identity = "possible" if identity != "unmatched" else identity
@@ -561,7 +754,12 @@ def assess_release(release, work, preferences, medium="all"):
             f"This release is part {part[0]} of {part[1]} of the book, not the whole book"
         )
     if identity != "corroborated":
-        if not part:
+        if shares_author and not credits_book and not part:
+            review.append(
+                "The release credits only a co-author, not the first-listed author "
+                f"{work['authors'][0]}, and no ISBN of this book matches"
+            )
+        elif not part:
             review.append("Confirm this release contains the selected title and author")
     else:
         explanation.append(
@@ -635,6 +833,9 @@ def assess_release(release, work, preferences, medium="all"):
             "Popularity groups each tracker/indexer by source preference; "
             "equal source priorities use stable source identifiers, not cross-source counts"
         )
+    from app.domain import book_match as bm
+    from app.domain.book_identity import book_for
+
     return ReleaseAssessment(
         identity=identity,
         blocked=blocked,
@@ -642,6 +843,11 @@ def assess_release(release, work, preferences, medium="all"):
         explanation=explanation,
         formats=formats,
         source_origin=origin,
+        series_evidence=bm.series_evidence(
+            getattr(release, "title", None) or release.raw_title or "", book_for(work)
+        )
+        if verdict.accepted
+        else 0,
     )
 
 
@@ -685,6 +891,7 @@ def ranking_key(release, assessment, preferences):
     return (
         bool(assessment.blocked),
         {"corroborated": 0, "possible": 1, "unmatched": 2}[assessment.identity],
+        -assessment.series_evidence,
         *(scores[c] for c in preferences.criteria),
         # Existing three-criterion profiles keep their order; narrator preference
         # breaks remaining ties until the user explicitly moves it earlier.

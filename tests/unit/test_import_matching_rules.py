@@ -40,6 +40,20 @@ def test_identifiers_are_namespaced_and_invalid_values_do_not_gain_identity():
     assert isbn_key("9781234567890") is None
     assert isbn_key("an ISBN mentioned in text 9781234567897") is None
     assert identifier("uuid", "123456789X") is None
+    # #78: Calibre's Kindle ASIN schemes, as attribute or "scheme:value" prefix.
+    for scheme, value in [
+        ("MOBI-ASIN", "B00ABCDEFG"),
+        ("AMAZON", "b00abcdefg"),
+        ("amazon_uk", "B00ABCDEFG"),
+        ("AMAZON_CO_JP", "B00ABCDEFG"),
+        (None, "amazon:B00ABCDEFG"),
+        (None, "amazon_de:B00ABCDEFG"),
+        (None, "mobi-asin:B00ABCDEFG"),
+    ]:
+        assert identifier(scheme, value) == ("asin", "B00ABCDEFG"), (scheme, value)
+    assert identifier("MOBI-ASIN", "7b3c1d2e-aaaa-bbbb-cccc-1234567890ab") is None
+    assert identifier("amazonian", "B00ABCDEFG") is None
+    assert identifier("calibre", "B00ABCDEFG") is None
     assert catalog_identifiers({"isbn_10": "123456789X", "isbn13": "9781234567897"}) == {
         ("isbn", "9781234567897")
     }
@@ -185,9 +199,10 @@ def facts_and_version():
 
 @pytest.mark.parametrize(
     "changed",
-    ["narrator", "language", "year", "abridged", "title", "author", "identifier", "pending"],
+    ["narrator", "language", "year", "abridged", "title", "author", "identifier"],
 )
-def test_identifier_does_not_override_contradictory_recording_evidence(changed):
+@pytest.mark.parametrize("pending", [False, True])
+def test_identifier_does_not_override_contradictory_recording_evidence(changed, pending):
     facts, version, work = facts_and_version()
     assert not candidate_evidence(facts, version, work, work, False).conflicts
     if changed == "narrator":
@@ -204,8 +219,108 @@ def test_identifier_does_not_override_contradictory_recording_evidence(changed):
         work.authors = ["Different Writer"]
     elif changed == "identifier":
         version.identifiers = {"asin": "B098765432"}
-    candidate = candidate_evidence(facts, version, work, work, changed == "pending")
+    candidate = candidate_evidence(facts, version, work, work, pending)
     assert candidate.conflicts
+    if pending and changed in {"title", "author", "identifier"}:
+        # A pending catalog review is waived only by identifier, title and authors.
+        assert "Resolve this catalog version's pending metadata conflict" in candidate.conflicts
+
+
+def test_pending_review_is_waived_only_by_identifier_title_and_authors():
+    """Item 3 (2026-12-14): a pending catalog refresh does not hold a file that names
+    this edition by identifier with agreeing title and authors."""
+    from app.importing.matching import PENDING_REVIEW_WAIVED, pending_review_waived
+
+    facts, version, work = facts_and_version()
+    candidate = candidate_evidence(facts, version, work, work, True)
+    assert not candidate.conflicts and PENDING_REVIEW_WAIVED in candidate.reasons
+    evidence = {"group": {"candidates": [candidate.model_dump(mode="json")]}}
+    assert pending_review_waived(evidence, "group", version.id)
+    assert not pending_review_waived(evidence, "other-group", version.id)
+    assert not pending_review_waived(evidence, "group", uuid4())
+    assert not pending_review_waived(None, "group", version.id)
+    # The proof is the frozen evidence: a stored candidate with any conflict is not waived.
+    tampered = candidate.model_dump(mode="json")
+    tampered["conflicts"] = ["Language differs"]
+    assert not pending_review_waived({"group": {"candidates": [tampered]}}, "group", version.id)
+    tampered = candidate.model_dump(mode="json")
+    tampered["identifier_match"] = False
+    assert not pending_review_waived({"group": {"candidates": [tampered]}}, "group", version.id)
+    facts.identifiers = []
+    candidate = candidate_evidence(facts, version, work, work, True)
+    assert "Resolve this catalog version's pending metadata conflict" in candidate.conflicts
+    assert PENDING_REVIEW_WAIVED not in candidate.reasons
+
+
+@pytest.mark.parametrize(
+    ("catalog", "embedded", "conflicts"),
+    [
+        # The ISBN names the edition: an ASIN the catalog does not list is not a conflict.
+        ({"isbn_13": "9781000000016"}, [("isbn", "9781000000016"), ("asin", "B0CORPUS01")], False),
+        # The catalog lists a different ASIN for this edition: still a conflict.
+        (
+            {"isbn_13": "9781000000016", "asin": "B0CORPUS02"},
+            [("isbn", "9781000000016"), ("asin", "B0CORPUS01")],
+            True,
+        ),
+        # An ISBN the catalog lacks is never waived, even next to a matching one.
+        (
+            {"isbn_13": "9781000000016"},
+            [("isbn", "9781000000016"), ("isbn", "9781000000023")],
+            True,
+        ),
+        # Only the ASIN matches: an ISBN the catalog lacks still conflicts.
+        ({"asin": "B0CORPUS01"}, [("isbn", "9781000000016"), ("asin", "B0CORPUS01")], True),
+        # No identifier matches: nothing is waived.
+        ({"isbn_13": "9781000000023"}, [("isbn", "9781000000016"), ("asin", "B0CORPUS01")], True),
+    ],
+)
+def test_an_isbn_match_is_not_blocked_by_an_asin_the_catalog_lacks(catalog, embedded, conflicts):
+    """T15-3 (2026-12-16): extra non-edition identifiers never block a matching ISBN."""
+    facts, version, work = facts_and_version()
+    version.medium, version.narrators = "ebook", []
+    facts.narrators = []
+    version.identifiers = catalog
+    facts = MatchEvidence(
+        **{
+            **facts.model_dump(),
+            "identifiers": [{"namespace": key, "value": value} for key, value in embedded],
+        }
+    )
+    candidate = candidate_evidence(facts, version, work, work, False)
+    unsupported = "Catalog identifiers do not support all embedded assertions"
+    assert (unsupported in candidate.conflicts) is conflicts
+
+
+@pytest.mark.parametrize(
+    ("file_authors", "identified", "agrees"),
+    [
+        # T25-1 (2026-12-19) replaces the every-requested-author rule.
+        ([["alex morgan"]], True, True),  # first-listed author, edition identified
+        ([["alex morgan"]], False, True),  # first-listed author alone is enough
+        ([["mira vale"]], True, True),  # another catalog author, with the identifier
+        ([["mira vale"]], False, False),  # another catalog author, no identifier
+        ([["alex morgan", "jonah reyes"]], False, True),  # extra people are fine
+        ([["jonah reyes"]], True, False),  # nobody the catalog lists
+        ([], True, False),  # no authors at all are never "some of them"
+    ],
+)
+def test_some_requested_authors_with_an_edition_identifier(file_authors, identified, agrees):
+    """T15-4/T25-1: Honoured Enemy credits Feist only (catalog Feist + Forstchen)."""
+    from app.importing.matching import AUTHORS_SUBSET_IDENTIFIED
+
+    facts, version, work = facts_and_version()
+    work.authors = ["Alex Morgan", "Mira Vale"]
+    facts = MatchEvidence(
+        **{
+            **facts.model_dump(),
+            "authors": file_authors,
+            "identifiers": facts.model_dump()["identifiers"] if identified else [],
+        }
+    )
+    candidate = candidate_evidence(facts, version, work, work, False)
+    assert (AUTHORS_SUBSET_IDENTIFIED in candidate.reasons) is agrees
+    assert ("Embedded authors are missing or differ" in candidate.conflicts) is not agrees
 
 
 def test_edition_labels_are_not_a_different_title():
@@ -280,3 +395,29 @@ def test_identified_ebook_accepts_short_title_and_keeps_meaningful_subtitles():
             "Embedded title is missing or differs"
             in candidate_evidence(facts, version, work, work, False).conflicts
         )
+
+
+def test_calibre_asin_schemes_are_read_and_uuids_are_not_invalid(tmp_path):
+    root = tmp_path.resolve()
+    opf = (
+        '<package xmlns="http://www.idpf.org/2007/opf" '
+        'xmlns:opf="http://www.idpf.org/2007/opf"><metadata '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>First Harbor</dc:title><dc:creator>Alex Morgan</dc:creator>"
+        "<dc:language>en</dc:language>"
+        '<dc:identifier opf:scheme="MOBI-ASIN">B00ABCDEFG</dc:identifier>'
+        '<dc:identifier opf:scheme="calibre">7b3c1d2e-aaaa-bbbb-cccc-1234567890ab</dc:identifier>'
+        '</metadata><manifest><item id="chapter" href="chapter.xhtml" '
+        'media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="chapter"/></spine></package>'
+    )
+    epub(root / "pack/book.epub", metadata=opf)
+    snapshot = inspect_download(root, "pack")
+    facts = group_evidence(snapshot, InspectedGroup(**snapshot["groups"][0]))
+    assert facts.model_dump()["identifiers"] == [{"namespace": "asin", "value": "B00ABCDEFG"}]
+    assert not facts.issues
+    uuid_only = opf.replace("B00ABCDEFG", "7b3c1d2e-aaaa-bbbb-cccc-1234567890ab")
+    epub(root / "other/book.epub", metadata=uuid_only)
+    snapshot = inspect_download(root, "other")
+    facts = group_evidence(snapshot, InspectedGroup(**snapshot["groups"][0]))
+    assert facts.identifiers == [] and not facts.issues

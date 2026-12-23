@@ -167,7 +167,7 @@ export default function Connections({
                 <DeleteConfiguration
                   name={connection.name}
                   disabled={command.isPending}
-                  description="Remove this library connection, its saved credentials, and its library folder settings from Dewarr. Books and files in your library app are kept."
+                  description="Remove this library connection, its saved credentials, and its library folder settings from BiblioHound. Books and files in your library app are kept."
                   onDelete={async () =>
                     result(
                       await api.DELETE("/api/integrations/{integration_id}", {

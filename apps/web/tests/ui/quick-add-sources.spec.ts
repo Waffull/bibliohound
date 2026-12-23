@@ -1,6 +1,6 @@
 import { expect, test } from "../fixtures";
 
-test("Quick add follows defaults and format overrides; sources provide compact rows and complete details", async ({
+test("Quick add requests the ebook whatever the saved preference is; sources provide compact rows and complete details", async ({
   page,
 }, testInfo) => {
   const errors: string[] = [];
@@ -93,7 +93,7 @@ test("Quick add follows defaults and format overrides; sources provide compact r
         state: "completed",
         count: 0,
         message:
-          "Indexers selected for search: 0 torrent, 1 Usenet. No torrent indexers are eligible. Enable a searchable torrent indexer with book or audiobook categories in Prowlarr and check Dewarr's source exclusions. Adding qBittorrent does not add torrent sources.",
+          "Indexers selected for search: 0 torrent, 1 Usenet. No torrent indexers are eligible. Enable a searchable torrent indexer with book or audiobook categories in Prowlarr and check BiblioHound's source exclusions. Adding qBittorrent does not add torrent sources.",
       },
     ],
     items: [
@@ -313,16 +313,19 @@ test("Quick add follows defaults and format overrides; sources provide compact r
   submitGate = new Promise<void>((resolve) => {
     finishSubmit = resolve;
   });
-  await page.getByRole("button", { name: /^Quick add ·/ }).click();
+  // This reader's saved preference is ebook and audiobook.
+  await page
+    .getByRole("button", { name: "Quick add · Ebook", exact: true })
+    .click();
   const startingStatus = page.getByRole("region", {
     name: "Quick add progress",
   });
-  await expect(startingStatus).toContainText("Starting your request…");
+  await expect(startingStatus).toContainText("Starting ebook request…");
   await expect(startingStatus).toBeVisible();
   finishSubmit!();
   submitGate = undefined;
   await expect(page.getByText("Preferred downloads queued")).toBeVisible();
-  expect(posted[0].specification).toEqual({});
+  expect(posted[0].specification).toEqual({ mode: "ebook" });
   await page.getByLabel("Quick add format", { exact: true }).click();
   const split = page.locator(".quick-add-split");
   const menuOptions = page.locator(".quick-add-options");
@@ -330,9 +333,10 @@ test("Quick add follows defaults and format overrides; sources provide compact r
   const menuBox = (await menuOptions.boundingBox())!;
   expect(Math.abs(menuBox.x - splitBox.x)).toBeLessThanOrEqual(1);
   expect(menuBox.y).toBeGreaterThan(splitBox.y + splitBox.height);
+  // Newer Chromium builds report the computed `flex-start` as "flow-start".
   await expect(menuOptions.getByRole("button").first()).toHaveCSS(
     "justify-content",
-    "flex-start",
+    /^(flex-start|flow-start)$/,
   );
   await expect(menuOptions.getByRole("button").first()).toHaveCSS(
     "height",
@@ -349,23 +353,19 @@ test("Quick add follows defaults and format overrides; sources provide compact r
   submitGate = new Promise<void>((resolve) => {
     finishSubmit = resolve;
   });
-  await page.getByRole("button", { name: "Audiobook", exact: true }).click();
+  await page.getByRole("button", { name: "Ebook", exact: true }).click();
   await expect.poll(() => posted.length).toBe(3);
-  expect(posted[2].specification).toEqual({ mode: "audio" });
-  await expect(startingStatus).toContainText("Starting audiobook request…");
+  expect(posted[2].specification).toEqual({ mode: "ebook" });
+  await expect(startingStatus).toContainText("Starting ebook request…");
   await expect(startingStatus).not.toContainText("Preferred downloads queued");
   finishSubmit!();
   submitGate = undefined;
   await expect(startingStatus).toContainText("Preferred downloads queued");
   await page.getByLabel("Quick add format", { exact: true }).click();
-  await expect(page.locator(".quick-add-options button")).toHaveText([
-    "Both",
-    "Ebook",
-    "Audiobook",
-  ]);
-  await page.getByRole("button", { name: "Both", exact: true }).click();
+  await expect(page.locator(".quick-add-options button")).toHaveText(["Ebook"]);
+  await page.getByRole("button", { name: "Ebook", exact: true }).click();
   await expect.poll(() => posted.length).toBe(4);
-  expect(posted[3].specification).toEqual({ mode: "both" });
+  expect(posted[3].specification).toEqual({ mode: "ebook" });
   receipt = {
     id: "quick-1",
     status: "running",
@@ -409,7 +409,7 @@ test("Quick add follows defaults and format overrides; sources provide compact r
       },
     ],
   };
-  await expect(quickStatus).toContainText("Request needs attention");
+  await expect(quickStatus).toContainText("Request: Download review");
   await expect(quickStatus).not.toContainText("inspection budget");
   await expect(quickStatus).not.toContainText("Source checks");
   await expect(quickStatus).not.toContainText("inspected");
@@ -441,9 +441,9 @@ test("Quick add follows defaults and format overrides; sources provide compact r
     finishSubmit = resolve;
   });
   await page.getByLabel("Quick add format", { exact: true }).click();
-  await page.getByRole("button", { name: "Audiobook", exact: true }).click();
-  await expect(quickStatus).toContainText("Starting audiobook request…");
-  await expect(quickStatus).not.toContainText("Request needs attention");
+  await page.getByRole("button", { name: "Ebook", exact: true }).click();
+  await expect(quickStatus).toContainText("Starting ebook request…");
+  await expect(quickStatus).not.toContainText("Request: Download review");
   await expect(
     quickStatus.getByRole("link", { name: "Review sources" }),
   ).toHaveCount(0);
@@ -918,7 +918,10 @@ test("Quick add follows defaults and format overrides; sources provide compact r
   await page.getByRole("button", { name: /^Quick add ·/ }).click();
   await expect.poll(() => posted.length).toBe(6);
   expect(imported).toBe(1);
-  expect(posted[5]).toEqual({ work_id: work.id, specification: {} });
+  expect(posted[5]).toEqual({
+    work_id: work.id,
+    specification: { mode: "ebook" },
+  });
   await expect(page.getByText("Preferred downloads queued")).toBeVisible();
   await page
     .getByRole("button", { name: "Search sources", exact: true })

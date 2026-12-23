@@ -26,7 +26,8 @@ export default function ReleaseSelection({ artifact }: { artifact: Artifact }) {
       ? `${params.get("request")}:${params.get("slot") || artifact.release.medium}`
       : "",
   );
-  const [downloaderId, setDownloaderId] = useState("");
+  // Item 10 (10-3): shown read-only; the release's type picks the client.
+  const downloaderId = "";
   const [destinationId, setDestinationId] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [group, setGroup] = useState<Array<{ id: string; title: string }>>([]);
@@ -318,23 +319,11 @@ export default function ReleaseSelection({ artifact }: { artifact: Artifact }) {
           <Link to="/">Open a book and save the media you want first.</Link>
         </p>
       )}
-      <label>
-        Downloader
-        <select
-          value={downloader?.id || ""}
-          onChange={(event) => {
-            changed();
-            setDownloaderId(event.target.value);
-          }}
-        >
-          <option value="">Choose a tested downloader</option>
-          {downloaders.map((item) => (
-            <option key={item.id} value={item.id}>
-              {downloaderLabel(item)}
-            </option>
-          ))}
-        </select>
-      </label>
+      <p className="muted" aria-label="Download client">
+        {downloader
+          ? `Sends to ${downloaderLabel(downloader)} (chosen by release type in Settings)`
+          : `No ready ${artifact.release.protocol === "nzb" ? "Usenet" : "torrent"} client. An administrator sets download clients in Settings.`}
+      </p>
       <label>
         Library destination
         <select

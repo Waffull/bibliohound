@@ -3,23 +3,9 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import ContentSkeleton from "../components/ContentSkeleton";
 import { useRequestCounts } from "../hooks/useRequestCounts";
 import { requestFilter, type RequestFilter } from "./requestFilters";
+import { adminLists, approverLists, memberLists } from "./requestMenu";
 
 const SavedRequests = lazy(() => import("./ActivityRequests"));
-
-const filters: {
-  id: RequestFilter;
-  title: string;
-  approve?: boolean;
-  admin?: boolean;
-}[] = [
-  { id: "all", title: "Active" },
-  { id: "pending", title: "Pending", approve: true },
-  { id: "downloading", title: "Downloading" },
-  { id: "library", title: "In library" },
-  { id: "declined", title: "Declined" },
-  { id: "withdrawn", title: "Withdrawn" },
-  { id: "review", title: "Download review", admin: true },
-];
 
 export default function Requests({
   admin,
@@ -36,13 +22,10 @@ export default function Requests({
   const selected = requestFilter(hash, params.get("status"));
   const sort = params.get("sort") === "title" ? "title" : "newest";
   const counts = useRequestCounts().data;
-  const visible = filters.filter(
-    (filter) => (!filter.approve || canApprove) && (!filter.admin || admin),
-  );
-  const status =
-    (selected === "review" && !admin) || (selected === "pending" && !canApprove)
-      ? "all"
-      : selected;
+  const visible = admin ? adminLists : canApprove ? approverLists : memberLists;
+  const status = visible.some((tab) => tab.id === selected) ? selected : "all";
+  // Each number is the total of the list its tab opens.
+  const tabCount = (id: RequestFilter) => counts?.[id];
 
   function queryFor(nextStatus: RequestFilter, nextSort = sort) {
     const next = new URLSearchParams(search);
@@ -69,19 +52,11 @@ export default function Requests({
               aria-current={status === filter.id ? "page" : undefined}
             >
               {filter.title}
-              {(["pending", "downloading", "review"] as string[]).includes(
-                filter.id,
-              ) &&
-                (counts?.[filter.id as "pending" | "downloading" | "review"] ??
-                  0) > 0 && (
-                  <span className="requests-tab-count">
-                    {
-                      counts?.[
-                        filter.id as "pending" | "downloading" | "review"
-                      ]
-                    }
-                  </span>
-                )}
+              {(tabCount(filter.id) ?? 0) > 0 && (
+                <span className="requests-tab-count">
+                  {tabCount(filter.id)}
+                </span>
+              )}
             </Link>
           ))}
         </nav>
@@ -145,6 +120,7 @@ export default function Requests({
       <Suspense fallback={<ContentSkeleton />}>
         <SavedRequests
           canManage={canRequest}
+          admin={admin}
           status={status}
           sort={sort}
           q={params.get("q") || ""}

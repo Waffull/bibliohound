@@ -1,6 +1,6 @@
 # UI screenshots
 
-Captured from the actual Dewarr frontend with an isolated browser-test account and the bundled discovery catalog. Book covers and provider names belong to their respective owners. These are UI examples, not evidence of a connected production library or completed downloads.
+Captured from the actual BiblioHound frontend with an isolated browser-test account and the bundled discovery catalog. The plain covers are the app's own placeholders. Provider names belong to their respective owners. These are UI examples, not evidence of a connected production library or completed downloads.
 
 The old `screenshots.spec.ts` capture script was retired in the September 2026 test
 audit: it tried to bootstrap an account after the foundation project had already

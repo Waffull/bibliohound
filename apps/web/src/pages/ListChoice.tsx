@@ -6,6 +6,7 @@ import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
 import InfiniteScroll from "../components/InfiniteScroll";
 import { usePagedQuery } from "../hooks/usePagedQuery";
+import { problemNames } from "../statusNames";
 
 type ListView = components["schemas"]["ListView"];
 type Subscription = components["schemas"]["ReadingSubscription"];
@@ -28,7 +29,8 @@ function listMeta(
   if (typeof list.count === "number")
     parts.push(`${list.count} ${list.count === 1 ? "book" : "books"}`);
   if (list.shared) parts.push("Shared");
-  if (subscription && !subscription.subscription.enabled) parts.push("Paused");
+  if (subscription && !subscription.subscription.enabled)
+    parts.push(problemNames.paused);
   return parts.join(" · ");
 }
 

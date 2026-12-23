@@ -18,6 +18,7 @@ from app.db.models import MonitoredRelease, Operation, Work, WorkMetadataSource
 from app.domain.acquisition import RequestOptions
 from app.domain.availability import availability_for
 from app.domain.catalog_bindings import displayed_provider_works
+from app.domain.duplicate_books import existing_record
 from app.domain.hardcover_matching import MatchEvidence
 from app.domain.libro_enrichment import agrees, field_locked, stage
 from app.domain.libro_library import _cover, _open_lookup, _write_item, audio_context, store
@@ -325,6 +326,10 @@ async def _catalog_work(db, user, body: FollowInput):
         raise HTTPException(409, "Multiple books match this catalog record. Open the one you mean.")
     if roots:
         return await accessible_work(db, user, next(iter(roots)).id, lock=True)
+    if existing := await existing_record(
+        db, user, body.title, body.authors, provider="hardcover", external_id=body.external_id
+    ):
+        return await accessible_work(db, user, existing.id, lock=True)
     safe_cover = cover_url(body.cover_url)
     try:
         snapshot = catalog_snapshot(

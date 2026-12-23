@@ -213,6 +213,11 @@ async def test_bound_soulseek_request_keeps_its_own_language_after_defaults_chan
         client, body(catalog, "audio", audio_library_id=str(catalog["library"]), **constraints)
     )
     url = await any_language_search(client, database, catalog, soulseek, bound=old["request"]["id"])
+    async with database() as db, db.begin():
+        # T36: a name that is the catalog title is evidence of the catalog's
+        # language, so this release states another language to keep the test's point.
+        result = await db.get(SourceResult, soulseek["result"])
+        result.release_snapshot = {**result.release_snapshot, "language": "de"}
     response = await client.post(url, headers={"Idempotency-Key": "soulseek-strict-language"})
     assert response.status_code == 202, response.text
     identifier = UUID(response.json()["id"])

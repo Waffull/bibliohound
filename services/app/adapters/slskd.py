@@ -9,6 +9,7 @@ searchTimeout as milliseconds even though the request model says seconds
 import hashlib
 import json
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
@@ -107,8 +108,55 @@ def _contains_phrase(phrase: str, text: str) -> bool:
     )
 
 
+def _words(text: str) -> list[str]:
+    """Words of a name or path, ignoring case, punctuation, dots and underscores."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = re.sub(r"['\u2019]", "", text)
+    return re.sub(r"[\W_]+", " ", text).split()
+
+
+def _has_words(needle: list[str], words: list[str]) -> bool:
+    size = len(needle)
+    return bool(size) and any(words[i : i + size] == needle for i in range(len(words) - size + 1))
+
+
+def _author_forms(author: str, inverted: bool = True) -> list[list[str]]:
+    """Ways a folder writes one person's name: with or without initials, surname first.
+
+    T23-1 (2026-12-19): an exact phrase missed "Raymond E Feist", "Feist, Raymond E"
+    and "Everett, Percival", so those folders were never corroborated. A surname alone is
+    never enough.
+    """
+    full = _words(author)
+    core = [word for word in full if len(word) > 1]
+    forms = []
+    for words in (full, core):
+        if len(words) < 2:
+            continue
+        forms.append(words)
+        # Surname first only with the comma ("Feist, Raymond E"), as for indexer names.
+        if inverted:
+            for split in range(1, len(words)):
+                forms.append(words[split:] + words[:split])
+    return forms or ([full] if full else [])
+
+
 def _matched(expected: list[str], text: str) -> list[str]:
     return [item for item in expected if _contains_phrase(item, text)]
+
+
+def _matched_authors(authors: list[str], text: str) -> list[str]:
+    words = _words(text)
+    return [
+        author
+        for author in authors
+        if _contains_phrase(author, text)
+        or any(_has_words(form, words) for form in _author_forms(author, "," in text))
+    ]
+
+
+def _matched_title(title: str, text: str) -> bool:
+    return bool(_matched([title], text)) or _has_words(_words(title), _words(text))
 
 
 def optional_count(value: Any) -> int | None:
@@ -201,8 +249,8 @@ def group_responses(
             continue
         shown = directory or leaf_name(files[0].filename)
         path_text = f"{directory} {' '.join(file.filename for file in files)}"
-        matched_title = _matched([title], path_text)
-        matched_authors = _matched(authors, path_text)
+        matched_title = _matched_title(title, path_text)
+        matched_authors = _matched_authors(authors, path_text)
         identity = leaf_name(shown) or username
         releases.append(
             SlskdRelease(

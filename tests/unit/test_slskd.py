@@ -495,3 +495,72 @@ async def test_an_errored_transfer_fails_the_batch():
         state = await client.batch("attempt-1", release)
     assert state.state == "failed"
     assert state.completed is False
+
+
+def _folder(path, title, authors):
+    found = group_responses(
+        [{"username": "reader", "files": [{"filename": path, "size": 4}]}],
+        search_id="search-1",
+        observed_at=datetime.now(UTC),
+        title=title,
+        authors=authors,
+    )
+    return found[0]
+
+
+@pytest.mark.parametrize(
+    "path,title,author",
+    [
+        # T23-1 (2026-12-19): every Soulseek release of these books was rejected as
+        # "not clearly this book": the author had to appear exactly as the catalog writes it.
+        (
+            "@@a\\Raymond E Feist\\A Crown Imperilled\\book.epub",
+            "A Crown Imperilled",
+            "Raymond E. Feist",
+        ),
+        (
+            "@@a\\Feist, Raymond E\\Chaoswar 2 - A Crown Imperilled\\book.epub",
+            "A Crown Imperilled",
+            "Raymond E. Feist",
+        ),
+        ("@@a\\Raymond Feist - Midkemia\\Midkemia.epub", "Midkemia", "Raymond E. Feist"),
+        ("@@a\\Everett, Percival - James (2024)\\James.epub", "James", "Percival Everett"),
+        ("@@a\\Percival_Everett\\James\\James.epub", "James", "Percival Everett"),
+        (
+            "@@a\\Dennis E Taylor\\Bobiverse 6 - The Infinite Extent\\x.m4b",
+            "The Infinite Extent",
+            "Dennis E. Taylor",
+        ),
+        (
+            "@@a\\Nicola Upson\\Murder.at.the.Winter.Fair\\x.epub",
+            "Murder at the Winter Fair",
+            "Nicola Upson",
+        ),
+    ],
+)
+def test_a_folder_naming_the_author_in_another_written_form_is_this_book(path, title, author):
+    release = _folder(path, title, [author])
+    assert (release.title, release.authors) == (title, [author])
+
+
+@pytest.mark.parametrize(
+    "path,title,author,expected_authors",
+    [
+        # The surname alone is not the author; another book by the author is not this book.
+        ("@@a\\Everett\\James\\James.epub", "James", "Percival Everett", []),
+        ("@@a\\Henry James\\The Turn of the Screw\\x.epub", "James", "Percival Everett", []),
+        (
+            "@@a\\Raymond E Feist\\Magician\\Magician.epub",
+            "A Crown Imperilled",
+            "Raymond E. Feist",
+            ["Raymond E. Feist"],
+        ),
+    ],
+)
+def test_wrong_books_stay_unconfirmed(path, title, author, expected_authors):
+    release = _folder(path, title, [author])
+    assert release.authors == expected_authors
+    work = {"title": title, "authors": [author], "identifiers": []}
+    from app.domain.release_profiles import assess_release
+
+    assert assess_release(release, work, ReleasePreferences(), "ebook").identity != "corroborated"

@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { api, result, type Auth } from "../api/client";
 import type { components } from "../api/schema";
 import { randomUUID } from "../randomUUID";
+import { downloadNames, requestNames, stepNames } from "../statusNames";
 
 const CollectionReview = lazy(() => import("./CollectionReview"));
 
@@ -12,11 +13,11 @@ type SavedDownload = components["schemas"]["ReleaseDownloadStatus"];
 const labels: Record<SavedDownload["state"], string> = {
   preparing: "Starting download",
   queued: "Download queued",
-  downloading: "Downloading",
-  downloaded: "Downloaded",
-  imported: "In library",
-  failed: "Download not started",
-  cancelled: "Download cancelled",
+  downloading: requestNames.downloading,
+  downloaded: downloadNames.downloaded,
+  imported: requestNames.library,
+  failed: stepNames["not-started"],
+  cancelled: downloadNames.cancelled,
   selected: "Release prepared",
   "needs-review": "Review release",
 };

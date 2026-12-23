@@ -19,7 +19,7 @@ from app.db.models import (
 from app.db.session import session_factory
 from app.domain.permissions import MANAGE_REQUESTS, has
 from app.notifications import channels
-from app.notifications.events import DEFAULT_MEMBER_EVENTS, EVENTS, public_payload
+from app.notifications.events import DEFAULT_MEMBER_EVENTS, EVENTS, event_title, public_payload
 from app.security import decrypt_secrets
 
 
@@ -28,7 +28,11 @@ async def allowed_events(db, user):
         return list(EVENTS)
     policy = await db.get(NotificationPolicy, 1)
     allowed = policy.member_events if policy else DEFAULT_MEMBER_EVENTS
-    return [event for event in allowed if event != "request.pending" or has(user, MANAGE_REQUESTS)]
+    return [
+        event
+        for event in allowed
+        if (event != "request.pending" or has(user, MANAGE_REQUESTS)) and event != "request.waiting"
+    ]
 
 
 async def eligible(db, channel, event):
@@ -54,6 +58,8 @@ async def eligible(db, channel, event):
         return False
     if event.event_type == "request.pending":
         return has(user, MANAGE_REQUESTS)
+    if event.event_type == "request.waiting":
+        return user.role == "admin"
     return event.owner_id == user.id
 
 
@@ -104,7 +110,7 @@ def envelope(events, batch_id):
                 "id": str(event.id),
                 "type": event.event_type,
                 "occurred_at": event.created_at.isoformat(),
-                "title": EVENTS.get(event.event_type, clean["title"]),
+                "title": event_title(event.event_type, clean["path"]) or clean["title"],
                 "message": clean["message"],
                 "url": get_settings().public_url.rstrip("/") + clean["path"],
                 **({"cover_url": clean["cover_url"]} if "cover_url" in clean else {}),

@@ -382,7 +382,7 @@ function MamCheckError({ message }: { message?: string | null }) {
       : /proxy.*authentication|HTTPS tunnel/i.test(message)
         ? "Proxy rejected the connection. Check its credentials and settings."
         : /hostname.*resolved|DNS/i.test(message)
-          ? "Proxy not found. Connect Dewarr and Gluetun to the same Docker network."
+          ? "Proxy not found. Connect BiblioHound and Gluetun to the same Docker network."
           : /refused/i.test(message)
             ? "Proxy connection refused. Check its address and port."
             : /timed? out|timeout/i.test(message)

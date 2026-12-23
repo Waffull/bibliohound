@@ -5,6 +5,7 @@ import { api, result } from "../api/client";
 import { Notice } from "../components";
 import type { components } from "../api/schema";
 import { randomUUID } from "../randomUUID";
+import { reviewNames } from "../statusNames";
 
 type Difference = components["schemas"]["ListDifferenceView"];
 type Filter =
@@ -13,7 +14,7 @@ const labels: Record<string, string> = {
   same: "On both lists",
   local_only: "Only on this list",
   remote_only: "Only on Hardcover",
-  unmatched: "Needs matching",
+  unmatched: reviewNames["needs-matching"],
 };
 
 export default function ListDifferences({
@@ -164,7 +165,9 @@ export default function ListDifferences({
                     <option value="all">All compared books</option>
                     <option value="local_only">Only on this list</option>
                     <option value="remote_only">Only on Hardcover</option>
-                    <option value="unmatched">Needs matching</option>
+                    <option value="unmatched">
+                      {reviewNames["needs-matching"]}
+                    </option>
                   </select>
                 </label>
               </form>

@@ -59,8 +59,10 @@ async def test_title_and_series_queries_merge_results_and_keep_provenance(
     await configure_mam(client)
     await configure_prowlarr(client)
     saved = await begin(client, series)
+    # T35: the book query is main title + last name; the fixture's release is another
+    # author's collection, so the title-alone pass runs too (off-ramp 1).
     assert [q["query"] for q in saved["query_plan"]["queries"]] == [
-        "Harbor",
+        "Harbor Writer",
         "Harbor Cycle",
         "Harbor Stories",
     ]
@@ -71,18 +73,19 @@ async def test_title_and_series_queries_merge_results_and_keep_provenance(
     assert len(result["items"]) == 2
     assert all(r["query_keys"] == ["book", "series:0", "series:1"] for r in result["items"])
     assert {json.loads(r.content)["tor"]["text"] for r in source_http["calls"]} == {
+        "Harbor Writer",
         "Harbor",
         "Harbor Cycle",
         "Harbor Stories",
     }
     assert {
         r.url.params["query"] for r in prowlarr_http["calls"] if r.url.path.endswith("/search")
-    } == {"Harbor", "Harbor Cycle", "Harbor Stories"}
+    } == {"Harbor Writer", "Harbor", "Harbor Cycle", "Harbor Stories"}
     async with database() as db:
         assert await db.scalar(select(func.count()).select_from(SourceResult)) == 2
         assert await db.scalar(select(func.count()).select_from(AcquisitionIntent)) == 0
     await book_sources.run(UUID(saved["id"]), "mam")
-    assert len(source_http["calls"]) == 3
+    assert len(source_http["calls"]) == 4
     assert (await begin(client, series))["id"] == saved["id"]
 
 
@@ -96,7 +99,7 @@ async def test_query_plan_is_bounded_deduplicated_and_skips_unsupported_names(
     )
     saved = await begin(client, catalog)
     terms = saved["query_plan"]["queries"]
-    assert [q["query"] for q in terms] == ["Harbor", "A", "B", "C"]
+    assert [q["query"] for q in terms] == ["Harbor Writer", "A", "B", "C"]
     assert len(saved["query_plan"]["warnings"]) == 2
     await names(database, catalog, ["  Harbor   Stories ", "harbor stories"])
     deduped = await begin(client, catalog, key="same-series-names")
@@ -119,7 +122,12 @@ async def test_inherited_series_preference_and_request_override(
     assert override["profile"]["origins"]["search_series"] == "Request override"
     await defaults(client, {"search_series": True})
     await book_sources.run(UUID(title_only["id"]), "mam")
-    assert len(source_http["calls"]) == 1  # Already saved search scope is not expanded.
+    # Already saved search scope is not expanded to series names; the book's own passes ran
+    # (T35: title + last name, then the title alone, as the fixture's release is another book).
+    assert [json.loads(r.content)["tor"]["text"] for r in source_http["calls"]] == [
+        "Harbor Writer",
+        "Harbor",
+    ]
 
 
 @pytest.mark.parametrize("failure", [FailureKind.RATE_LIMIT, FailureKind.UNAVAILABLE])
@@ -138,23 +146,13 @@ async def test_independent_queries_resume_without_repeating_completed_results(
 
     monkeypatch.setattr(book_sources, "source_call", remote)
     saved = await begin(client, series)
-    if failure == FailureKind.RATE_LIMIT:
-        with pytest.raises(SourceSearchRetry):
-            await book_sources.run(UUID(saved["id"]), "mam")
-        partial = (await read(client, saved["id"])).json()
-        assert len(partial["items"]) == 1 and partial["sources"][0]["state"] == "completed"
-        await book_sources.run(UUID(saved["id"]), "mam")
-        assert calls == ["Harbor", "Harbor Cycle", "Harbor Cycle", "Harbor Stories"]
-    else:
-        await book_sources.run(UUID(saved["id"]), "mam")
-        assert calls == ["Harbor", "Harbor Cycle", "Harbor Stories"]
+    # T35: the failure hits the book's second pass ("Harbor"); the first pass's results are
+    # kept and the passes end there, so nothing is retried or repeated.
+    await book_sources.run(UUID(saved["id"]), "mam")
+    assert calls == ["Harbor Writer", "Harbor", "Harbor Cycle", "Harbor Stories"]
     result = (await read(client, saved["id"])).json()
     assert result["status"] == "completed" and len(result["items"]) == 1
-    assert result["items"][0]["query_keys"] == (
-        ["book", "series:0", "series:1"]
-        if failure == FailureKind.RATE_LIMIT
-        else ["book", "series:1"]
-    )
+    assert result["items"][0]["query_keys"] == ["book", "series:0", "series:1"]
 
 
 async def test_changed_series_evidence_fences_inflight_result_and_redacts_queries(
@@ -310,10 +308,9 @@ async def test_prowlarr_series_retry_keeps_title_and_same_indexer_deduplicated(
 
     monkeypatch.setattr(book_sources, "prowlarr_call", remote)
     saved = await begin(client, series)
-    with pytest.raises(SourceSearchRetry):
-        await book_sources.run(UUID(saved["id"]), "prowlarr")
     await book_sources.run(UUID(saved["id"]), "prowlarr")
-    assert calls == ["Harbor", "Harbor Cycle", "Harbor Cycle", "Harbor Stories"]
+    # T35: the rate limit hits the book's second pass; the first pass's results are kept.
+    assert calls == ["Harbor Writer", "Harbor", "Harbor Cycle", "Harbor Stories"]
     result = (await read(client, saved["id"])).json()
     assert len(result["items"]) == 1 and result["items"][0]["query_keys"] == [
         "book",

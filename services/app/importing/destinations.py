@@ -293,7 +293,7 @@ async def probe_route(operation_id: UUID, *, client_factory=None):
                 binding = payload.get("setup_downloader")
                 if not binding:
                     raise InspectionError(
-                        "Check this folder from the library picker so Dewarr can "
+                        "Check this folder from the library picker so BiblioHound can "
                         "confirm qBittorrent sees it."
                     )
                 await confirm_library_mapping(
@@ -331,7 +331,7 @@ async def probe_route(operation_id: UUID, *, client_factory=None):
             "qBittorrent will rename completed downloads into this folder. "
             "The seeding file and the library file are the same copy."
             if ok and seeding_rename
-            else "The download folder is read-only to Dewarr. "
+            else "The download folder is read-only to BiblioHound. "
             "Downloads will be copied into the library."
             if ok and report.get("source_writable") is False
             else "Hardlinks are unavailable for these folders. "
@@ -430,6 +430,14 @@ async def probe_route(operation_id: UUID, *, client_factory=None):
             from app.importing.policy_defaults import enable_verified_imports
 
             await enable_verified_imports(db, destination, operation.owner_id)
+            # T41: a passed verification retries the imports
+            # held for route, verification or staging reasons on this library.
+            from app.domain import route_requests
+            from app.importing.route_holds import release
+
+            await release(db, destination_id=destination.id)
+            # T42: requests whose download stopped at the route check search again.
+            await route_requests.release(db, destination_id=destination.id)
         db.add(
             AuditEvent(
                 actor_id=operation.owner_id,
@@ -451,12 +459,22 @@ def _mount_point(path: Path, mounts) -> Path | None:
 
 
 def choose_staging(
-    local: Path, explicit: Path | None, current: Path | None, *, inside_library=False
+    local: Path,
+    explicit: Path | None,
+    current: Path | None,
+    *,
+    inside_library=False,
+    writable=None,
 ) -> Path:
-    """Preserve existing storage; keep new staging inside libraries that exclude it."""
+    """Preserve existing storage; keep new staging inside libraries that exclude it.
+    ``writable(path)`` judges whether BiblioHound can write there (default: this process);
+    the replay passes the live container's view (T40)."""
+    can_write = writable or (lambda path: os.access(path, os.W_OK | os.X_OK))
     if explicit:
         return explicit
     mounts = filesystem_mounts()
+    if current and not inside_library and overlaps(local, current):
+        current = None  # T38: a library whose watcher stays on never keeps staging inside
     if current and not unsafe_staging(local, current):
         try:
             if _device(current) == _device(local) and _mount_point(current, mounts) == _mount_point(
@@ -476,7 +494,7 @@ def choose_staging(
             or os.path.ismount(local)
             or _mount_point(local, mounts) != _mount_point(local.parent, mounts)
             or _device(local.parent) != _device(local)
-            or not os.access(local.parent, os.W_OK | os.X_OK)
+            or not can_write(local.parent)
         )
     except (OSError, InspectionError):
         nested = True  # check_library_route reports missing/unreadable paths.
@@ -525,7 +543,7 @@ def check_library_route(
     if staged != library:
         raise InspectionError(
             f"The staging folder {staging} is on a different filesystem from {local}. "
-            "Mount a folder that contains both into Dewarr."
+            "Mount a folder that contains both into BiblioHound."
         )
 
 

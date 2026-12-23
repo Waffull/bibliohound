@@ -27,9 +27,10 @@ from app.db.models import (
     SourceResult,
     User,
     Version,
+    Work,
 )
 from app.db.session import session_factory
-from app.domain import automatic_dispatch, pack_coverage
+from app.domain import admin_pick, automatic_dispatch, pack_coverage
 from app.domain.acquisition import evaluate
 from app.domain.acquisition_selection import SelectionInput, prepare, reservation_for_release
 from app.domain.automatic_eligibility import (
@@ -38,6 +39,7 @@ from app.domain.automatic_eligibility import (
     collection_candidate,
     eligibility,
 )
+from app.domain.book_identity import ensure_match_context, match_context, request_work
 from app.domain.book_sources import checked
 from app.domain.downloaders import client_protocol, connection_or_404
 from app.domain.operations import transaction_lock
@@ -120,18 +122,14 @@ def protocol_rejection(protocol):
     )
 
 
-async def accept_route(db, operation, result_id, route, protocol):
-    if route is None:
-        await reject_candidate(db, operation, result_id, [protocol_rejection(protocol)])
-        return False
-    if route_ready(route):
+async def accept_route(db, operation, result_id, route, protocol, reason=None):
+    """Item 10: a release whose client cannot take it is rejected with the failed check.
+
+    Selection then goes on to the next release, which may use the other protocol.
+    """
+    if route is not None and route_ready(route):
         return True
-    if route["approval_key"] == "dispatch_approval":
-        finish(operation, "held", "The download client for this release is not ready")
-        return False
-    await reject_candidate(
-        db, operation, result_id, ["The download client for this release is not ready"]
-    )
+    await reject_candidate(db, operation, result_id, [reason or protocol_rejection(protocol)])
     return False
 
 
@@ -205,6 +203,45 @@ async def matching_route(db, body, protocol):
             "approval_key": "dispatch_approval",
         }
     return None
+
+
+async def release_route(db, operation, body, protocol):
+    """The client for this release's protocol: ``(route, None)`` or ``(None, reason)``.
+
+    Item 10 (decisions 10-1, 10-2): the run's frozen client for the protocol is used when
+    it is ready. Otherwise the client today's Settings choose for the protocol is used,
+    with the run's own library destination (so its approval stays the same). If that
+    fails too, the reason names the exact check: no client, disabled, not connected,
+    download folder not mapped, library folder not verified or not approved.
+    """
+    route = await matching_route(db, body, protocol)
+    if route is not None and route_ready(route):
+        return route, None
+    if protocol == "soulseek":
+        return None, protocol_rejection(protocol)
+    from app.db.models import User
+    from app.domain.automatic_routes import RouteRefusal, client_route, protocol_client
+    from app.domain.release_profiles import profile_snapshot
+
+    preferences = (await profile_snapshot(db, operation.owner_id)).preferences
+    wanted = wanted_protocol(protocol)
+    try:
+        if body.download_when_ready:
+            user = await db.get(User, operation.owner_id)
+            client = await client_route(
+                db, user, preferences, wanted, body.destination_id, body.destination_revision
+            )
+        else:
+            client = await protocol_client(db, preferences, wanted)
+    except RouteRefusal as refusal:
+        return None, refusal.reason
+    return {
+        "downloader": client,
+        "generation": client.credential_generation,
+        "destination_id": body.destination_id,
+        "destination_revision": body.destination_revision,
+        "approval_key": "dispatch_approval",
+    }, None
 
 
 def verify_version_snapshot(payload, version):
@@ -390,6 +427,8 @@ async def begin(
                 else {}
             ),
             "work": deepcopy(search.payload["work"]),
+            # T31: the catalog facts the evidence-first matcher needs, frozen with the request.
+            "match_context": await match_context(db, work.id),
             "profile": profile.model_dump(mode="json"),
             "requirements": rule,
             "version_identity_revision": version_revision(version) if version else None,
@@ -447,6 +486,7 @@ async def candidates(db, operation, work, profile, rule, version):
     from app.domain import release_blocklist
     from app.domain.pack_expansion import matches_source, pinned_source
 
+    await ensure_match_context(db, operation.payload, work.id)
     search_id = UUID(operation.payload["command"]["search_id"])
     pinned = operation.payload["command"].get("result_id")
     rows = list(
@@ -477,7 +517,7 @@ async def candidates(db, operation, work, profile, rule, version):
             release = type(release).model_validate(verified["release"])
         problems = eligibility(
             release,
-            operation.payload["work"],
+            request_work(operation.payload),
             rule,
             profile.preferences,
             version=version,
@@ -494,7 +534,7 @@ async def candidates(db, operation, work, profile, rule, version):
             problems.extend(
                 eligibility(
                     release,
-                    operation.payload["work"],
+                    request_work(operation.payload),
                     original_rule,
                     original_profile.preferences,
                     version=version,
@@ -512,6 +552,10 @@ async def candidates(db, operation, work, profile, rule, version):
             or row.expires_at <= datetime.now(UTC)
         ):
             problems.append("Source connection changed or this observation expired")
+        if problems and admin_pick.overridden(operation, row.id):
+            # T23-2: an administrator chose this release for the request; the release-name
+            # rules that rejected it are set aside. Download problems still stop it.
+            problems = [problem for problem in problems if admin_pick.hard(problem)]
         ranked_release = (
             release.model_copy(
                 update={
@@ -523,7 +567,10 @@ async def candidates(db, operation, work, profile, rule, version):
             else release
         )
         assessment = assess_release(
-            ranked_release, operation.payload["work"], profile.preferences, rule["medium"]
+            ranked_release,
+            request_work(operation.payload),
+            profile.preferences,
+            rule["medium"],
         )
         is_pack = collection_candidate(
             release, operation.payload["work"], operation.payload.get("pack_catalog")
@@ -669,6 +716,28 @@ async def run(identifier):
                 recovery_selection_id=operation.payload.get("recovery_selection_id"),
             )
             verify_version_snapshot(operation.payload, version)
+            from app.domain import collection_books
+
+            if not body.result_id and collection_books.is_collection(work):
+                # T37: a collection request becomes one request per book; a
+                # collection release is never downloaded.
+                intent = await db.get(AcquisitionIntent, body.intent_id)
+                status, message = await collection_books.split(db, user, intent, work)
+                finish(operation, status, message)
+                if status == "held":
+                    from app.notifications.events import record_event
+
+                    await record_event(
+                        db,
+                        key=f"request.collection-unknown:{intent.id}",
+                        event_type="request.waiting",
+                        owner_id=intent.owner_id,
+                        subject_id=intent.id,
+                        title=f"{work.title} needs an administrator",
+                        message=message,
+                        path="/requests",
+                    )
+                return
             if body.download_when_ready:
                 await automatic_dispatch.approve_route(
                     db,
@@ -714,6 +783,10 @@ async def run(identifier):
                 "result_id": str(row.id),
                 "source": release.source,
                 "title": release.raw_title,
+                # T23-1: what the title and author check compared, kept after the source
+                # results expire (the replay prints it).
+                "release_title": getattr(release, "title", None),
+                "authors": list(getattr(release, "authors", None) or [])[:6],
                 "reasons": list(
                     dict.fromkeys(
                         [*issues, *previous_decisions.get(str(row.id), {}).get("reasons", [])]
@@ -721,14 +794,40 @@ async def run(identifier):
                 ),
                 "inspected": str(row.id) in inspected,
                 "coverage": payload.get("verified", {}).get(str(row.id), {}).get("coverage"),
+                # T38 (item 5): the source result is deleted 25 minutes after the search;
+                # the best-ranked releases keep their snapshot so the replay can re-check
+                # them in full later (bounded: 25 per search).
+                **(
+                    {"source_key": row.source_key, "snapshot": row.release_snapshot}
+                    if rank < 25
+                    else {}
+                ),
             }
-            for _, row, release, issues in ranked
+            for rank, (_, row, release, issues) in enumerate(ranked)
         ]
+        # T39: an unknown series position never blocks; the decision
+        # carries a note instead.
+        from app.domain.automatic_eligibility import unconfirmed_series_number
+        from app.domain.book_identity import request_work
+
+        noted = request_work(payload) if payload.get("work") else None
+        for decision, (_, _, release, _) in zip(
+            payload["decisions"][:25], ranked[:25], strict=False
+        ):
+            if noted and (note := unconfirmed_series_number(release, noted)):
+                decision["note"] = note
         operation.payload = payload
         if not possible:
             from app.domain.release_download_status import selection_feedback
-            from app.domain.selection_feedback import no_release_message
+            from app.domain.selection_feedback import no_release_message, release_note
 
+            if not payload["decisions"] and not body.result_id:
+                work_id = (payload.get("work") or {}).get("id")
+                work_row = await db.get(Work, UUID(str(work_id))) if work_id else None
+                note = release_note(work_row.metadata_fields if work_row else None)
+                if note:
+                    payload = {**payload, "release_note": note}
+                    operation.payload = payload
             message = (
                 "This release could not be downloaded. Inspect its details or refresh sources."
                 if body.result_id
@@ -736,10 +835,19 @@ async def run(identifier):
             )
             finish(operation, "held", message)
             operation.message = selection_feedback(operation)[0]
+            if not body.result_id:
+                # T23-2: tell administrators once when it keeps waiting.
+                await admin_pick.waiting_alert(db, operation)
+            if not payload["decisions"] and not body.result_id:
+                # Nothing to choose from: the request waits, so the
+                # "held" notification would ask for an action nobody can take.
+                from app.importing.hold_reasons import quiet_operation
+
+                await quiet_operation(db, operation.id)
             return
         row, preview = possible[0][1], possible[0][2]
-        route = await matching_route(db, body, preview.protocol)
-        if not await accept_route(db, operation, row.id, route, preview.protocol):
+        route, refusal = await release_route(db, operation, body, preview.protocol)
+        if not await accept_route(db, operation, row.id, route, preview.protocol, refusal):
             return
         cached = payload.get("verified", {}).get(str(row.id))
         payload = {
@@ -937,12 +1045,13 @@ async def run(identifier):
                     )
                     return
                 descriptor = load_descriptor(artifact.descriptor)
-                route = await matching_route(db, body, fresh.protocol)
-                if not await accept_route(db, operation, row.id, route, fresh.protocol):
+                route, refusal = await release_route(db, operation, body, fresh.protocol)
+                if not await accept_route(db, operation, row.id, route, fresh.protocol, refusal):
                     return
+                await ensure_match_context(db, operation.payload, work.id)
                 reasons = eligibility(
                     fresh,
-                    operation.payload["work"],
+                    request_work(operation.payload),
                     rule,
                     profile.preferences,
                     version=version,
@@ -966,7 +1075,7 @@ async def run(identifier):
                     reasons.extend(
                         eligibility(
                             fresh,
-                            operation.payload["work"],
+                            request_work(operation.payload),
                             original_rule,
                             original_profile.preferences,
                             version=version,

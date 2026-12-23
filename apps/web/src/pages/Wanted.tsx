@@ -19,19 +19,20 @@ import RequestNextAction, {
   requestTargetLabel,
 } from "../components/RequestNextAction";
 import { randomUUID } from "../randomUUID";
+import { requestNames, stepNames } from "../statusNames";
 
 type Spec = components["schemas"]["RequestOptions"];
 export type WantedVersion = components["schemas"]["VersionView"];
 const label = (slot: string) =>
   slot === "audio" ? "Audiobook" : slot === "ebook" ? "Ebook" : "Either medium";
-const stateLabel = (state: string) =>
-  ({
-    wanted: "Wanted",
-    satisfied: "Available",
-    paused: "Paused",
-    cancelled: "Cancelled",
-    "awaiting-inventory": "Check inventory",
-  })[state] || state;
+/** What saving would do for a format: the states of a preview, not of a request. */
+const previewStatus: Record<string, string> = {
+  satisfied: requestNames.library,
+  paused: requestNames.pending,
+  cancelled: requestNames.withdrawn,
+  "awaiting-inventory": stepNames["check-inventory"],
+};
+const stateLabel = (state: string) => previewStatus[state] ?? stepNames.wanted;
 
 export default function Wanted({
   workId,
@@ -185,7 +186,7 @@ export default function Wanted({
       </h2>
       <p className="muted">
         {autoDownload
-          ? "Track the media you want and skip copies already in your library. Save a request, then choose a source to acquire missing media."
+          ? "Track the media you want and skip copies already in your library. Save a request; missing media is searched for and downloaded automatically."
           : "Ask for a book without starting the download. Someone with approval access can accept it into the library, or decline it."}
       </p>
       {version ? (
@@ -388,7 +389,7 @@ export default function Wanted({
                 <div className="source-attribution" key={reason.id}>
                   <span>
                     {reason.label}
-                    {reason.active ? "" : " · Cancelled"}
+                    {reason.active ? "" : ` · ${requestNames.withdrawn}`}
                   </span>
                   {intent.can_withdraw && reason.active && (
                     <button

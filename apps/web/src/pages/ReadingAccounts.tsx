@@ -24,6 +24,7 @@ import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
 import { randomUUID } from "../randomUUID";
 import { useTrackStoryGraphToRead } from "../hooks/useTrackStoryGraphToRead";
+import { problemNames, stepNames } from "../statusNames";
 
 const ReadingListDetails = lazy(() => import("./ReadingListDetails"));
 
@@ -378,9 +379,9 @@ function StoryGraphConnection({
       help={
         <SettingHelp label="StoryGraph">
           Paste the _storygraph_session and remember_user_token cookies from
-          app.thestorygraph.com. They are a full StoryGraph login. Dewarr stores
-          them encrypted and does not show them again. Shelves, tags, and lists
-          you paste stay in sync with that session.
+          app.thestorygraph.com. They are a full StoryGraph login. BiblioHound
+          stores them encrypted and does not show them again. Shelves, tags, and
+          lists you paste stay in sync with that session.
         </SettingHelp>
       }
       status={
@@ -899,12 +900,12 @@ function TrackedList({
             <CircleCheck size={13} aria-hidden="true" />
           )}
           {!sub.enabled
-            ? "Paused"
+            ? problemNames.paused
             : {
                 idle: "Tracking",
-                queued: "Update queued",
+                queued: stepNames.queued,
                 running: "Updating",
-                failed: "Needs attention",
+                failed: problemNames["update-failed"],
               }[sub.state] || "Tracking"}
         </span>
         <div className="reading-row-actions">

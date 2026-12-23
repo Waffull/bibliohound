@@ -139,7 +139,9 @@ def main():
             parser.error(
                 "Choose unit test paths, or --full; prefer backend journeys for routine checks"
             )
-        paths = args.tests or (["tests/unit", "tests/contracts"] if args.suite == "unit" else [])
+        paths = args.tests or (
+            ["tests/unit", "tests/contracts", "tests/corpus"] if args.suite == "unit" else []
+        )
         if args.full and args.suite == "backend":
             paths = ["tests"]
         command = [

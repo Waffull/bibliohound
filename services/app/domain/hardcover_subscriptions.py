@@ -19,6 +19,7 @@ from app.db.models import (
 )
 from app.db.session import session_factory
 from app.domain.catalog_network import CatalogGateway
+from app.domain.duplicate_books import existing_record
 from app.domain.list_subscriptions import apply_records, context, next_due
 from app.domain.visibility import visible_origin_work, visible_work
 from app.domain.work_graph import canonical_work
@@ -126,6 +127,15 @@ async def catalog_match(db, owner, record):
     roots = {work.id: work for work in [await canonical_work(db, w.id) for w in sources]}
     if len(roots) == 1:
         work = next(iter(roots.values()))
+    elif existing := await existing_record(
+        db,
+        owner,
+        record["title"],
+        record["authors"],
+        provider="hardcover",
+        external_id=record["external_id"],
+    ):
+        work = existing
     else:
         work = Work(
             title=record["title"],

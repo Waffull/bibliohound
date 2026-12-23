@@ -1,9 +1,12 @@
 import asyncio
+import re
+from importlib.metadata import version
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
 from app.adapters.contracts import AdapterError, FailureKind, ResponseTooLarge
+from app.brand import NAME, PROJECT_URL
 
 
 def configured_url(value: str) -> str:
@@ -29,15 +32,50 @@ def configured_url(value: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
 
 
+DEFAULT_CONTACT = PROJECT_URL
+
+
+def user_agent() -> str:
+    """Name/version (contact): Wikimedia refuses library default agents
+    ("python-httpx/x") with HTTP 403 and asks automated clients for contact details."""
+    from app.config import get_settings
+
+    # T43 (2026-12-22): Wikimedia's policy needs an email or a specific URL;
+    # the public project URL is the default contact, BOOK_METADATA_CONTACT overrides it.
+    contact = (get_settings().metadata_contact or "").strip() or DEFAULT_CONTACT
+    contact = f"+{contact}" if contact.startswith(("http://", "https://")) else contact
+    return f"{NAME}/{get_settings().build_version or version('dewarr')} ({contact})"
+
+
+def bare_token(token: str | None) -> str | None:
+    """T43: a token pasted with its "Bearer " prefix (Hardcover's
+    settings page shows it that way) is sent once, not as "Bearer Bearer …"."""
+    if token is None:
+        return None
+    token = re.sub(r"^bearer(?:\s+|$)", "", token.strip(), flags=re.I).strip()
+    return token or None
+
+
 class JsonEndpoint:
-    def __init__(self, base_url: str, token: str | None = None, *, transport=None, proxy=None):
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        *,
+        transport=None,
+        proxy=None,
+        service: str | None = None,
+    ):
+        # T42: a named service (a metadata source) reports its own
+        # refusals; the library-token wording below is for library servers only.
+        self.service = service
         self.response_headers = {}
         self.client = httpx.AsyncClient(
             base_url=configured_url(base_url) + "/",
             headers={
-                **({"Authorization": f"Bearer {token}"} if token else {}),
+                **({"Authorization": f"Bearer {bare_token(token)}"} if bare_token(token) else {}),
                 "Accept": "application/json",
-                "User-Agent": "BookSearch/0.1 (self-hosted catalog client)",
+                "User-Agent": user_agent(),
             },
             timeout=httpx.Timeout(30, connect=10),
             trust_env=False,
@@ -88,6 +126,14 @@ class JsonEndpoint:
                     404: FailureKind.NOT_FOUND,
                     429: FailureKind.RATE_LIMIT,
                 }
+                if status in kinds and self.service:
+                    answer = (await response.aread())[:2048].decode("utf-8", "replace")
+                    answer = " ".join(answer.split())[:160]
+                    raise AdapterError(
+                        kinds[status],
+                        f"{self.service} refused the request (HTTP {status})"
+                        + (f": {answer}" if answer else ""),
+                    )
                 if status in kinds:
                     raise AdapterError(
                         kinds[status],

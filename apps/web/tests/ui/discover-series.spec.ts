@@ -114,7 +114,7 @@ test("Discover series tab scrolls through saved pages without starting catalog r
     page.getByText("Book 1.5", { exact: true }).first(),
   ).toBeVisible();
   await expect(
-    page.getByText("Book 2 · Order needs review", { exact: true }).first(),
+    page.getByText("Book 2 · Check the order", { exact: true }).first(),
   ).toBeVisible();
   await expect(
     page.getByRole("img", { name: "Cover of Beyond the Tides" }).first(),

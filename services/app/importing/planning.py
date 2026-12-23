@@ -28,7 +28,7 @@ from app.importing.collection_contents import freeze as freeze_contents
 from app.importing.grouping import current_grouping
 from app.importing.inspection import InspectedFile
 from app.importing.match_evidence import isbn_key
-from app.importing.matching import GroupMatch, match_group
+from app.importing.matching import GroupMatch, match_group, pending_review_waived
 from app.importing.metadata import ExportMetadata, initial_sidecars
 from app.importing.naming import (
     ImportGroup,
@@ -237,7 +237,9 @@ async def freeze_plan(db, admin, inspection_id: UUID, body: FreezeInput):
             )
             .limit(1)
         )
-        if pending:
+        if pending and not pending_review_waived(
+            matches, uuid5(row.id, selection.group_key), version.id
+        ):
             raise HTTPException(
                 409, "Resolve this version's metadata conflict before mapping files"
             )
@@ -346,7 +348,16 @@ async def freeze_plan(db, admin, inspection_id: UUID, body: FreezeInput):
     # deletion of library content is part of failed-download recovery.
     from app.domain.download_recovery import replacement_folders
 
-    replacement_folders(plan, replacements)
+    roots = {}
+    if replacements:
+        from app.importing.destinations import destination_configuration
+
+        for medium, identifier in body.destinations.items():
+            destination = await db.get(ImportDestination, identifier)
+            if destination is not None and destination.workflow != "bookdrop":
+                configuration = await destination_configuration(db, destination)
+                roots[medium] = configuration.get("root_path")
+    replacement_folders(plan, replacements, roots)
     selected_files = sorted({file.path for group in groups for file in group.files})
     document = {
         "schema_version": 2,

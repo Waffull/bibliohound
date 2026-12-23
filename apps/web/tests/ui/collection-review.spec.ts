@@ -328,7 +328,7 @@ for (const scenario of ["single", "alternate", "unmapped"]) {
     expect(downloads).toEqual([]);
     await expect.poll(() => inspected).toBe(true);
     await expect(
-      dialog.getByText("1 already in your library", { exact: true }),
+      dialog.getByText("1 in library", { exact: true }),
     ).toBeVisible();
     await expect(
       dialog.getByRole("heading", { name: "The Lost Symbol", exact: true }),

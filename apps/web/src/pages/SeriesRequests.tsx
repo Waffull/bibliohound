@@ -16,16 +16,17 @@ import SeriesAutomaticRoutes, {
 } from "./SeriesAutomaticRoutes";
 import { BookOpen, Headphones } from "lucide-react";
 import { randomUUID } from "../randomUUID";
+import { bookNames, requestNames, stepNames } from "../statusNames";
 
 type Spec = components["schemas"]["RequestOptions"];
 type Preview = components["schemas"]["SeriesRequestView"];
 const states: Record<string, string> = {
-  satisfied: "Available",
-  wanted: "Missing",
-  pending: "Already requested",
-  "awaiting-inventory": "Check inventory",
-  paused: "Waiting for approval",
-  cancelled: "Cancelled",
+  satisfied: requestNames.library,
+  wanted: bookNames.missing,
+  pending: bookNames.requested,
+  "awaiting-inventory": stepNames["check-inventory"],
+  paused: requestNames.pending,
+  cancelled: requestNames.withdrawn,
 };
 
 export default function SeriesRequests({
@@ -541,11 +542,11 @@ export default function SeriesRequests({
             </div>
           )}
           <p className="series-request-totals">
-            {value.counts.wanted} missing · {value.counts.satisfied} available ·{" "}
-            {value.counts.pending}{" "}
+            {value.counts.wanted} missing · {value.counts.satisfied}{" "}
+            {requestNames.library.toLowerCase()} · {value.counts.pending}{" "}
             {value.status === "preview" ? "already requested" : "requested"}
             {value.counts.cancelled > 0 &&
-              ` · ${value.counts.cancelled} cancelled`}
+              ` · ${value.counts.cancelled} ${requestNames.withdrawn.toLowerCase()}`}
           </p>
           {value.main_membership === "user-confirmed" && (
             <p>

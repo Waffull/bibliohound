@@ -20,6 +20,7 @@ from app.db.models import (
     DownloadMembership,
     DownloadRecovery,
     ImportEntry,
+    User,
 )
 from app.domain import download_attempts as downloads
 from app.domain import download_memberships
@@ -134,6 +135,9 @@ class AttemptPage(BaseModel):
 
 
 async def view(db, user, row, selection):
+    # An administrator may view another user's download (#80, D7c); show the owner's records.
+    owns = row.owner_id == user.id
+    owner = user if owns else await db.get(User, row.owner_id)
     message = row.message
     automatic = await db.scalar(select(AutomaticImport).where(AutomaticImport.attempt_id == row.id))
     if automatic and automatic.state == "held":
@@ -168,6 +172,7 @@ async def view(db, user, row, selection):
     repairing = bool(repair and repair.state == "pending")
     repairable = (
         user.role == "admin"
+        and owns
         and row.external_may_exist
         and not repairing
         and row.state not in {"complete", "cancelled"}
@@ -188,7 +193,7 @@ async def view(db, user, row, selection):
         )
     }
     for item in await download_memberships.for_attempt(db, row.id):
-        if item.owner_id != user.id:
+        if item.owner_id != row.owner_id:
             continue
         target = await db.get(AcquisitionTarget, item.target_id)
         members.append(
@@ -200,7 +205,7 @@ async def view(db, user, row, selection):
                 state=item.state,
                 target_state=target.state,
                 message=target.message,
-                fulfillment=await fulfillment_view(db, user, row, item),
+                fulfillment=await fulfillment_view(db, owner, row, item),
                 join_operation_id=memberships[item.id].join_operation_id,
             )
         )
@@ -244,7 +249,9 @@ async def view(db, user, row, selection):
             select(DownloadRecovery).where(
                 DownloadRecovery.attempt_id == row.id,
                 DownloadRecovery.selection_id.in_(
-                    select(AcquisitionSelection.id).where(AcquisitionSelection.owner_id == user.id)
+                    select(AcquisitionSelection.id).where(
+                        AcquisitionSelection.owner_id == row.owner_id
+                    )
                 ),
             )
         )
@@ -269,7 +276,10 @@ async def view(db, user, row, selection):
             )
             for r in recoveries
         ],
-        can_report_problem=user.role != "viewer" and row.state == "complete" and not recoveries,
+        can_report_problem=owns
+        and user.role != "viewer"
+        and row.state == "complete"
+        and not recoveries,
         imported_asset_id=imported.asset_id if imported else None,
         id=row.id,
         created_at=row.created_at,
@@ -281,8 +291,9 @@ async def view(db, user, row, selection):
         source=selection.frozen["release"].get("source"),
         message=message,
         external_may_exist=row.external_may_exist,
-        can_cancel=not row.external_may_exist and row.state != "cancelled",
-        can_recheck=not recoveries
+        can_cancel=owns and not row.external_may_exist and row.state != "cancelled",
+        can_recheck=(owns or downloads.admin_may_recheck(user, row))
+        and not recoveries
         and row.state != "cancelled"
         and not repairing
         and (not row.lease_until or row.lease_until <= datetime.now(UTC))
@@ -424,7 +435,7 @@ async def listing(
 
 @router.get("/{attempt_id}", response_model=AttemptView)
 async def detail(attempt_id: UUID, user: CurrentUser, db: Database, work_id: UUID | None = None):
-    row = await downloads.owned_attempt(db, user, attempt_id)
+    row = await downloads.readable_attempt(db, user, attempt_id)
     selection = await db.get(AcquisitionSelection, row.selection_id)
     if work_id:
         selection = await db.scalar(
@@ -433,7 +444,7 @@ async def detail(attempt_id: UUID, user: CurrentUser, db: Database, work_id: UUI
             .join(AcquisitionIntent, AcquisitionIntent.id == AcquisitionSelection.intent_id)
             .where(
                 DownloadMembership.attempt_id == row.id,
-                AcquisitionSelection.owner_id == user.id,
+                AcquisitionSelection.owner_id == row.owner_id,
                 AcquisitionIntent.work_id.in_(family_ids(work_id)),
             )
         )
@@ -454,6 +465,19 @@ async def cancel(attempt_id: UUID, user: Member, db: Database):
 async def recheck(attempt_id: UUID, user: Member, db: Database):
     row = await downloads.recheck(db, user, attempt_id)
     result = await view(db, user, row, await db.get(AcquisitionSelection, row.selection_id))
+    await db.commit()
+    return result
+
+
+class RetryImportView(BaseModel):
+    retried: int
+    not_retried: int
+
+
+@router.post("/{attempt_id}/retry-import", response_model=RetryImportView, status_code=202)
+async def retry_import(attempt_id: UUID, user: Admin, db: Database):
+    """T41: retry a held import from the request page."""
+    result = await downloads.admin_retry_import(db, user, attempt_id)
     await db.commit()
     return result
 

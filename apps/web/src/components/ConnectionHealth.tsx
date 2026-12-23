@@ -37,11 +37,11 @@ export default function ConnectionHealth() {
         <span aria-live="polite">{label}</span>
       </summary>
       <div className="connection-health-panel" aria-label="Connection issues">
-        <strong>Connections need attention</strong>
+        <strong>Connection problems</strong>
         {health.isError && (
           <p role="status">
             Unable to refresh connection health. Check your connection to
-            Dewarr.
+            BiblioHound.
           </p>
         )}
         <ul>
@@ -73,9 +73,9 @@ export default function ConnectionHealth() {
         </ul>
         <small>
           Connection issues are automatically rechecked before this alert
-          appears and retried about once a minute while you’re using Dewarr.
-          Routine checks run every 5 minutes. Service cooldowns may delay a
-          retry.
+          appears and retried about once a minute while you’re using
+          BiblioHound. Routine checks run every 5 minutes. Service cooldowns may
+          delay a retry.
         </small>
       </div>
     </details>

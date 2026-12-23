@@ -336,9 +336,11 @@ test("global search opens book details and legacy source menus return to search"
   await expect(
     page.getByRole("heading", { name: titles[0], exact: true }),
   ).toBeVisible();
+  // D8 and fork item 2: only an administrator searches sources or picks a release;
+  // a member's book page offers no source search.
   await expect(
     page.getByRole("button", { name: "Search sources", exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(0);
   await page.getByRole("link", { name: "Back to search results" }).click();
   await expect(search).toHaveValue("Earthsea");
   for (const path of [

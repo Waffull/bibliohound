@@ -3074,6 +3074,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/library/review/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Dismiss
+     * @description T43: "No catalog match" for one, several or all selected
+     *     Library review items. Matching one later (Find the book) still works.
+     */
+    post: operations["dismiss_api_library_review_dismiss_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/library/works/{work_id}/part-sets": {
     parameters: {
       query?: never;
@@ -3641,10 +3662,56 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** Request Counts */
+    /**
+     * Request Counts
+     * @description Each number is the total of the list its tab opens (T43).
+     */
     get: operations["request_counts_api_requests_counts_get"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/requests/attention": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Request Attention
+     * @description Admin bar: the Needs attention list's own cards, by kind. ``total`` stays held
+     *     downloads + review (T25-6: waiting requests do not raise the bar); the Needs attention
+     *     tab shows the whole list's count from /counts.
+     */
+    get: operations["request_attention_api_requests_attention_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/requests/bulk": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Bulk
+     * @description T43: one action on one, several or all selected requests.
+     *     Each request goes through its single-item path; a refusal never stops the others.
+     */
+    post: operations["bulk_api_requests_bulk_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3662,6 +3729,68 @@ export interface paths {
     get: operations["request_detail_api_requests__intent_id__get"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/requests/{intent_id}/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Search Now
+     * @description T22 (2026-12-18): search a waiting request now, as its owner; owner or
+     *     administrator. The automatic schedule restarts from this search.
+     */
+    post: operations["search_now_api_requests__intent_id__search_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/requests/{intent_id}/releases/{slot}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Found Releases
+     * @description T23-2: releases the owner's last search found, each with why it was not chosen.
+     */
+    get: operations["found_releases_api_requests__intent_id__releases__slot__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/requests/{intent_id}/releases": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Choose Release
+     * @description T23-2: an administrator downloads one found release for the request, as its owner,
+     *     through the normal selection run and import checks (D8: members never pick).
+     */
+    post: operations["choose_release_api_requests__intent_id__releases_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3749,6 +3878,26 @@ export interface paths {
     put?: never;
     /** Recheck */
     post: operations["recheck_api_acquisition_downloads__attempt_id__recheck_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/acquisition/downloads/{attempt_id}/retry-import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Retry Import
+     * @description T41: retry a held import from the request page.
+     */
+    post: operations["retry_import_api_acquisition_downloads__attempt_id__retry_import_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -6274,6 +6423,39 @@ export interface components {
       /** Imported Asset Id */
       imported_asset_id?: string | null;
     };
+    /** AttentionCounts */
+    AttentionCounts: {
+      /**
+       * Held Downloads
+       * @default 0
+       */
+      held_downloads: number;
+      /**
+       * Review
+       * @default 0
+       */
+      review: number;
+      /**
+       * Waiting
+       * @default 0
+       */
+      waiting: number;
+      /**
+       * Paused
+       * @default 0
+       */
+      paused: number;
+      /**
+       * Total
+       * @default 0
+       */
+      total: number;
+      /**
+       * Complete
+       * @default true
+       */
+      complete: boolean;
+    };
     /** AuthView */
     AuthView: {
       user: components["schemas"]["UserView"];
@@ -6796,6 +6978,37 @@ export interface components {
       /** Display Name */
       display_name: string;
     };
+    /** BulkInput */
+    BulkInput: {
+      /**
+       * Action
+       * @enum {string}
+       */
+      action: "retry" | "approve" | "choose-next" | "reject-release" | "remove";
+      /** Request Ids */
+      request_ids: string[];
+    };
+    /** BulkItem */
+    BulkItem: {
+      /**
+       * Id
+       * Format: uuid
+       */
+      id: string;
+      /** Ok */
+      ok: boolean;
+      /** Message */
+      message: string;
+    };
+    /** BulkResult */
+    BulkResult: {
+      /** Done */
+      done: number;
+      /** Refused */
+      refused: number;
+      /** Items */
+      items: components["schemas"]["BulkItem"][];
+    };
     /** CandidateDecision */
     CandidateDecision: {
       /**
@@ -6951,6 +7164,27 @@ export interface components {
       items: components["schemas"]["ListChoice"][];
       /** Next Cursor */
       next_cursor?: number | null;
+    };
+    /** ChooseReleaseInput */
+    ChooseReleaseInput: {
+      /** Slot */
+      slot: string;
+      /**
+       * Result Id
+       * Format: uuid
+       */
+      result_id: string;
+    };
+    /** ChooseReleaseView */
+    ChooseReleaseView: {
+      request: components["schemas"]["RequestView"];
+      /**
+       * Operation Id
+       * Format: uuid
+       */
+      operation_id: string;
+      /** Message */
+      message: string;
     };
     /** ClaimInput */
     ClaimInput: {
@@ -8134,6 +8368,32 @@ export interface components {
       /** Signing Algorithm */
       signing_algorithm: string;
     };
+    /** DismissInput */
+    DismissInput: {
+      /** Asset Ids */
+      asset_ids: string[];
+    };
+    /** DismissItem */
+    DismissItem: {
+      /**
+       * Id
+       * Format: uuid
+       */
+      id: string;
+      /** Ok */
+      ok: boolean;
+      /** Message */
+      message: string;
+    };
+    /** DismissResult */
+    DismissResult: {
+      /** Done */
+      done: number;
+      /** Refused */
+      refused: number;
+      /** Items */
+      items: components["schemas"]["DismissItem"][];
+    };
     /** DownloadBrowseEntry */
     DownloadBrowseEntry: {
       /** Name */
@@ -8703,6 +8963,20 @@ export interface components {
       /** Error */
       error?: string | null;
     };
+    /** FolderReadiness */
+    FolderReadiness: {
+      /**
+       * Destination Id
+       * Format: uuid
+       */
+      destination_id: string;
+      /** Name */
+      name: string;
+      /** Ready */
+      ready: boolean;
+      /** Reason */
+      reason?: string | null;
+    };
     /** FollowBook */
     FollowBook: {
       /**
@@ -8968,6 +9242,34 @@ export interface components {
       /** Limit */
       limit: number;
     };
+    /** FoundRelease */
+    FoundRelease: {
+      /**
+       * Result Id
+       * Format: uuid
+       */
+      result_id: string;
+      /** Source */
+      source: string;
+      /** Title */
+      title: string;
+      /** Reasons */
+      reasons: string[];
+      /** Can Choose */
+      can_choose: boolean;
+    };
+    /** FoundReleasesView */
+    FoundReleasesView: {
+      /**
+       * State
+       * @enum {string}
+       */
+      state: "ready" | "expired" | "running" | "none";
+      /** Searched At */
+      searched_at?: string | null;
+      /** Items */
+      items: components["schemas"]["FoundRelease"][];
+    };
     /** FreezeInput */
     FreezeInput: {
       /** Inspection Revision */
@@ -9231,6 +9533,23 @@ export interface components {
     HTTPValidationError: {
       /** Detail */
       detail?: components["schemas"]["ValidationError"][];
+    };
+    /**
+     * HoldView
+     * @description Where an import stopped, why, and what fixes it (0.9.3 structured hold reason).
+     */
+    HoldView: {
+      /**
+       * Stage
+       * @enum {string}
+       */
+      stage: "search" | "download" | "processing" | "import" | "library";
+      /** Code */
+      code: string;
+      /** Reason */
+      reason: string;
+      /** Fix */
+      fix: string;
     };
     /** IdentifierEvidence */
     IdentifierEvidence: {
@@ -10359,7 +10678,7 @@ export interface components {
       limit: number;
       /**
        * Matcher Version
-       * @default 8
+       * @default 9
        */
       matcher_version: number;
     };
@@ -11804,6 +12123,27 @@ export interface components {
         [key: string]: string;
       };
     };
+    /**
+     * ProtocolReadiness
+     * @description Item 10: whether releases of one type can download now, or the failed check.
+     */
+    ProtocolReadiness: {
+      /**
+       * Protocol
+       * @enum {string}
+       */
+      protocol: "torrent" | "nzb";
+      /** Client Id */
+      client_id?: string | null;
+      /** Client Name */
+      client_name?: string | null;
+      /** Ready */
+      ready: boolean;
+      /** Reason */
+      reason?: string | null;
+      /** Folders */
+      folders?: components["schemas"]["FolderReadiness"][];
+    };
     /** ProwlarrConnectionInput */
     ProwlarrConnectionInput: {
       /** Base Url */
@@ -12121,6 +12461,8 @@ export interface components {
       updated_at: string;
       /** Request Id */
       request_id?: string | null;
+      /** Request Status */
+      request_status?: string | null;
       /** Source Checks */
       source_checks?: components["schemas"]["QuickAddSourceCheck"][];
     };
@@ -12614,6 +12956,11 @@ export interface components {
       formats: string[];
       /** Source Origin */
       source_origin: string;
+      /**
+       * Series Evidence
+       * @default 0
+       */
+      series_evidence: number;
     };
     /** ReleaseDownloadStatus */
     ReleaseDownloadStatus: {
@@ -12943,15 +13290,55 @@ export interface components {
        */
       downloading: number;
       /**
+       * Waiting
+       * @default 0
+       */
+      waiting: number;
+      /**
+       * Stuck
+       * @default 0
+       */
+      stuck: number;
+      /**
        * Review
        * @default 0
        */
       review: number;
       /**
+       * Attention
+       * @default 0
+       */
+      attention: number;
+      /**
+       * Library
+       * @default 0
+       */
+      library: number;
+      /**
+       * Declined
+       * @default 0
+       */
+      declined: number;
+      /**
+       * Withdrawn
+       * @default 0
+       */
+      withdrawn: number;
+      /**
+       * All
+       * @default 0
+       */
+      all: number;
+      /**
        * Active
        * @default 0
        */
       active: number;
+      /**
+       * Sidebar Status
+       * @default downloading
+       */
+      sidebar_status: string;
     };
     /** RequestInput */
     RequestInput: {
@@ -13068,6 +13455,11 @@ export interface components {
        */
       owner_name: string;
       /**
+       * Also Waiting
+       * @default []
+       */
+      also_waiting: string[];
+      /**
        * Can Open Book
        * @default false
        */
@@ -13088,6 +13480,11 @@ export interface components {
        */
       can_withdraw: boolean;
       /**
+       * Can Search Now
+       * @default false
+       */
+      can_search_now: boolean;
+      /**
        * Approval Status
        * @default approved
        */
@@ -13106,6 +13503,13 @@ export interface components {
       /** Description */
       description: string;
       release_policy?: components["schemas"]["ProfileSnapshot"] | null;
+    };
+    /** RetryImportView */
+    RetryImportView: {
+      /** Retried */
+      retried: number;
+      /** Not Retried */
+      not_retried: number;
     };
     /** ReviewInput */
     ReviewInput: {
@@ -13384,6 +13788,17 @@ export interface components {
        */
       offset: number;
     };
+    /** SearchNowView */
+    SearchNowView: {
+      request: components["schemas"]["RequestView"];
+      /**
+       * Operation Id
+       * Format: uuid
+       */
+      operation_id: string;
+      /** Message */
+      message: string;
+    };
     /** SearchQueryEvidence */
     SearchQueryEvidence: {
       /** Kind */
@@ -13506,6 +13921,8 @@ export interface components {
       downloaders: components["schemas"]["DownloaderChoice"][];
       /** Destinations */
       destinations: components["schemas"]["DestinationChoice-Output"][];
+      /** Protocols */
+      protocols?: components["schemas"]["ProtocolReadiness"][];
     };
     /** SelectionPage */
     SelectionPage: {
@@ -14554,6 +14971,8 @@ export interface components {
       state: string;
       /** Message */
       message: string;
+      /** Details */
+      details?: string | null;
       /** Source Artifact Id */
       source_artifact_id?: string | null;
       /**
@@ -14575,6 +14994,13 @@ export interface components {
       import_state?: string | null;
       /** Selection Status */
       selection_status?: string | null;
+      /**
+       * Can Choose Release
+       * @default false
+       */
+      can_choose_release: boolean;
+      /** Review Path */
+      review_path?: string | null;
       /** Attempt State */
       attempt_state?: string | null;
       /** Attempt Id */
@@ -14594,6 +15020,11 @@ export interface components {
        * @default false
        */
       can_recheck: boolean;
+      /**
+       * Can Retry Import
+       * @default false
+       */
+      can_retry_import: boolean;
       /**
        * Needs Review
        * @default false
@@ -14629,6 +15060,7 @@ export interface components {
       attempt_message?: string | null;
       /** Repair Message */
       repair_message?: string | null;
+      hold?: components["schemas"]["HoldView"] | null;
       /**
        * Can Repair
        * @default false
@@ -14638,6 +15070,11 @@ export interface components {
       shared_books?: string[];
       /** Transfer Notes */
       transfer_notes?: string[];
+      /**
+       * Status
+       * @default wanted
+       */
+      status: string;
     };
     /** TorrentDescriptor */
     TorrentDescriptor: {
@@ -21601,6 +22038,39 @@ export interface operations {
       };
     };
   };
+  dismiss_api_library_review_dismiss_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DismissInput"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DismissResult"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   work_part_sets_api_library_works__work_id__part_sets_get: {
     parameters: {
       query?: never;
@@ -22683,6 +23153,9 @@ export interface operations {
               | "declined"
               | "withdrawn"
               | "review"
+              | "waiting"
+              | "stuck"
+              | "attention"
             )
           | null;
         sort?: "newest" | "title";
@@ -22771,6 +23244,59 @@ export interface operations {
       };
     };
   };
+  request_attention_api_requests_attention_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AttentionCounts"];
+        };
+      };
+    };
+  };
+  bulk_api_requests_bulk_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["BulkInput"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["BulkResult"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   request_detail_api_requests__intent_id__get: {
     parameters: {
       query?: never;
@@ -22789,6 +23315,104 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["RequestView"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  search_now_api_requests__intent_id__search_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        intent_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SearchNowView"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  found_releases_api_requests__intent_id__releases__slot__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        intent_id: string;
+        slot: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["FoundReleasesView"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  choose_release_api_requests__intent_id__releases_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        intent_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ChooseReleaseInput"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ChooseReleaseView"];
         };
       };
       /** @description Validation Error */
@@ -23022,6 +23646,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AttemptView"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  retry_import_api_acquisition_downloads__attempt_id__retry_import_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        attempt_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RetryImportView"];
         };
       };
       /** @description Validation Error */

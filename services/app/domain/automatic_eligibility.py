@@ -6,12 +6,29 @@ from pathlib import PurePosixPath
 from app.domain import pack_coverage
 from app.domain.acquisition import language_accepts
 from app.domain.audio_manifest import distinct_numbered_tracks, single_part_name
+from app.domain.catalog_titles import names_one_part
 from app.domain.release_profiles import assess_release, catalog_language_release
 from app.domain.release_versions import abridgment, version_reasons
 from app.domain.request_constraints import constrained_preferences
+from app.domain.series_identity import title_outside_series_note
 from app.domain.title_matching import compatible_title
 
+NEVER_COLLECTIONS = "Collection releases are never downloaded; each book is fetched on its own"
 EBOOKS = {"epub", "pdf", "cbz"}
+
+
+def unconfirmed_series_number(release, work) -> str | None:
+    """The matcher's plain reason when the release states a book number and no source gives
+    this book's place in a series (see book_match.unconfirmed_number)."""
+    from app.domain.book_identity import release_verdict
+
+    try:
+        verdict = release_verdict(release, work)
+    except Exception:  # noqa: BLE001 - the identity check above already decided
+        return None
+    return verdict.unconfirmed if verdict.accepted else None
+
+
 AUDIO = {"m4b", "mp3", "flac", "aac", "ogg", "opus"}
 SIDECARS = {"jpg", "jpeg", "png", "webp", "opf", "nfo", "txt", "cue", "m3u"}
 PARTIAL = re.compile(r"\b(?:sample|excerpt|preview|incomplete|truncated)\d*\b", re.I)
@@ -24,11 +41,23 @@ PACK = re.compile(
 
 
 def collection_candidate(release, work, catalog=None):
+    from app.domain.release_names import whole_omnibus
+
+    if whole_omnibus(release.raw_title, work) or whole_omnibus(
+        getattr(release, "title", "") or "", work
+    ):
+        # T24-3 (2026-12-19): the request is this omnibus, not a pack of other books.
+        return False
     text = " ".join(
         [release.raw_title, getattr(release, "title", ""), *getattr(release, "tags", [])]
     )
+    from app.domain import book_match as bm
+
     return bool(
         PACK.search(text)
+        # T38 (item 4): the matcher's general collection wording, unless the request is
+        # itself that collection's own wording.
+        or (bm.collection_wording(text) and not bm.collection_wording(work.get("title") or ""))
         or len((release.details.get("collection_contents") or {}).get("items", [])) > 1
         or len(release.coverage) > 1
         or any(
@@ -39,8 +68,23 @@ def collection_candidate(release, work, catalog=None):
             # Series membership alone does not make a single book a collection.
             # Use the same title equivalence as source identity (e.g. & / and).
             and not compatible_title(getattr(release, "title", release.raw_title), work["title"])
+            # T23-1: "Title (Series, Book 6)" for the saved position is one book.
+            and not title_outside_series_note(getattr(release, "title", release.raw_title), work)
         )
     )
+
+
+def requested_language_work(work, required):
+    """T36: the matcher refuses names marked with a language other than the wanted one; a
+    request for another language than the catalog record's wants that language. The
+    catalog's own language is kept so a plain name is never read as the requested one."""
+    from app.domain import book_match as bm
+
+    wanted = bm.lang_code(required)
+    catalog = bm.lang_code(work.get("language")) or "en"
+    if not wanted or wanted == catalog:
+        return work
+    return {**work, "language": wanted, "catalog_language": catalog}
 
 
 def eligibility(
@@ -54,6 +98,8 @@ def eligibility(
     unattended=False,
     catalog=None,
 ):
+    required_language = rule["language"] or (version.language if version else None)
+    work = requested_language_work(work, required_language)
     release = catalog_language_release(release, work)
     preferences = constrained_preferences(preferences, rule)
     assessment = assess_release(release, work, preferences, rule["medium"])
@@ -69,7 +115,6 @@ def eligibility(
         reasons.append("The source must corroborate the catalog title and author")
     if release.medium != rule["medium"]:
         reasons.append("The source must identify the requested medium")
-    required_language = rule["language"] or (version.language if version else None)
     if not language_accepts(required_language, release.language):
         reasons.append("The source does not confirm the required language")
     if release.protocol == "soulseek":
@@ -100,7 +145,15 @@ def eligibility(
     )
     if PARTIAL.search(text):
         reasons.append("The source labels this release as partial content")
+    elif names_one_part(release.raw_title) and not names_one_part(work.get("title")):
+        # Item 12: "Title Part 1 of 3 - Author" is one part of the book; skip it here
+        # instead of downloading it for the import to hold. A catalog book that is itself
+        # a part ("Title, Part 1 of 2") still matches its own part.
+        reasons.append("The source labels this release as partial content")
     if is_pack:
+        # T37: collection releases are never downloaded, with
+        # no fallback; a collection request becomes one request per book.
+        reasons.append(NEVER_COLLECTIONS)
         if not preferences.allows_series_packs:
             reasons.append("Collection downloads are disabled by this request's preferences")
         if not pack_sources:

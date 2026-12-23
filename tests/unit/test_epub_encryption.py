@@ -107,3 +107,70 @@ def test_other_encryption_stays_held(tmp_path, change):
     assert snapshot["files"][0]["state"] == "held"
     assert not snapshot["groups"]
     assert "root:" not in str(snapshot)
+
+
+def _rewrite(path, encryption=None, package=None, extra=None):
+    with zipfile.ZipFile(path) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    if encryption:
+        entries["META-INF/encryption.xml"] = encryption(
+            entries["META-INF/encryption.xml"].decode()
+        ).encode()
+    if package:
+        entries["OEBPS/book.opf"] = package(entries["OEBPS/book.opf"].decode()).encode()
+    entries.update(extra or {})
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+
+
+ADOBE = "http://ns.adobe.com/pdf/enc#RC"
+
+
+@pytest.mark.parametrize("media_type", ["font/woff", "application/vnd.ms-opentype"])
+@pytest.mark.parametrize("algorithm", ["http://www.idpf.org/2008/embedding", ADOBE])
+def test_font_obfuscation_is_not_drm(tmp_path, algorithm, media_type):
+    path = tmp_path / "book.epub"
+    epub(path, obfuscated_font=True)
+    _rewrite(
+        path,
+        encryption=lambda text: text.replace("http://www.idpf.org/2008/embedding", algorithm),
+        package=lambda text: text.replace('media-type="font/woff"', f'media-type="{media_type}"'),
+    )
+    [file] = inspect_download(tmp_path, path.name)["files"]
+    assert file["state"] == "inspected", file
+
+
+@pytest.mark.parametrize("case", ["aes-xhtml", "rights", "adobe-on-xhtml", "idpf-on-image"])
+def test_real_drm_is_held_in_plain_words(tmp_path, case):
+    path = tmp_path / "book.epub"
+    epub(path, obfuscated_font=True)
+    if case == "aes-xhtml":
+        _rewrite(
+            path,
+            encryption=lambda text: text.replace(
+                "http://www.idpf.org/2008/embedding", "http://www.w3.org/2001/04/xmlenc#aes128-cbc"
+            ).replace("OEBPS/font.woff", "OEBPS/chapter.xhtml"),
+        )
+    elif case == "rights":
+        _rewrite(path, extra={"META-INF/rights.xml": b"<rights/>"})
+    elif case == "adobe-on-xhtml":
+        _rewrite(
+            path,
+            encryption=lambda text: text.replace(
+                "http://www.idpf.org/2008/embedding", ADOBE
+            ).replace("OEBPS/font.woff", "OEBPS/chapter.xhtml"),
+        )
+    else:
+        _rewrite(
+            path,
+            package=lambda text: text.replace('media-type="font/woff"', 'media-type="image/png"'),
+        )
+    [file] = inspect_download(tmp_path, path.name)["files"]
+    assert file["state"] == "held", file
+    assert "DRM-protected" in file["reason"], file["reason"]
+    assert "Reject this download and pick another release" in file["reason"]
+    from app.importing import hold_reasons
+
+    record = hold_reasons.explain(file["reason"])
+    assert record["code"] == "drm-protected" and "Reject this download" in record["fix"]

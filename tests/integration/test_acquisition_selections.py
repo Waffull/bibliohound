@@ -507,7 +507,8 @@ async def test_private_library_grants_and_artifact_owner_are_required(
         member_id = member_user.id
         actor = await db.get(User, UUID(admin["id"]))
         actor.role = "member"
-    assert (await prepare(client, selection_route)).status_code == 409
+    # Item 2: a member never chooses a release, whatever its grants.
+    assert (await prepare(client, selection_route)).status_code == 403
     options = (await client.get("/api/acquisition/selections/options")).json()
     assert options["destinations"] == []
     async with database() as db, db.begin():

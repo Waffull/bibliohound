@@ -36,9 +36,10 @@ async def verify_grimmory(
         raise PublicationError("Choose a Grimmory library that accepts audiobooks")
     if "scan" not in capabilities.operations and not configuration.watcher_enabled:
         if staging_root is not None and overlaps(worker_root, staging_root):
+            # T38: the folder watcher stays on; never advise turning it off.
             raise PublicationError(
-                "Allow library scans in the Grimmory connection and keep its folder watcher "
-                "disabled when staging inside this library"
+                "BiblioHound's staging folder is inside this Grimmory library; BiblioHound moves "
+                "staging beside the library on the same share before importing"
             )
         raise PublicationError(
             "Enable Grimmory folder watch or provide a library-management connection"
@@ -135,7 +136,7 @@ def check_grimmory_persistence(persistence, medium, mode):
         raise PublicationError(
             "Grimmory's Move files to library pattern is enabled globally. Use "
             "Bookdrop for Grimmory-managed naming, or disable that setting in "
-            "Grimmory before using Dewarr's direct library import."
+            "Grimmory before using BiblioHound's direct library import."
         )
     relevant = {"audiobook"} if medium == "audio" else {"epub", "pdf", "cbx"}
     if relevant.intersection(persistence["write_formats"]) and mode != "copy":

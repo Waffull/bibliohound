@@ -5,7 +5,7 @@ import base64
 import hashlib
 from datetime import UTC, datetime, timedelta
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert
 
@@ -14,7 +14,23 @@ from app.domain.cache_entries import prune
 from app.domain.image_memory import image_memory
 from app.domain.image_memory import image_response as response_bytes
 from app.domain.operations import transaction_lock
-from app.importing.covers import CoverError, fetch_cover, normalize_cover, validated_url
+from app.importing.covers import (
+    CoverError,
+    CoverMissing,
+    fetch_cover,
+    normalize_cover,
+    validated_url,
+)
+
+# Item 13 (2026-12-16): "no cover" is a normal answer, never a 404. Browsing pages whose
+# covers are missing sent bursts of 404s that CrowdSec's http-probing scenario (404/403/400 on
+# distinct paths) took for a scan and banned the user's IP. 204 counts as neither; an <img> still
+# fires its error event, so the web app falls back to its next cover or its no-cover tile.
+MISSING = "missing"
+
+
+def no_cover(max_age=3600):
+    return Response(status_code=204, headers={"Cache-Control": f"private, max-age={max_age}"})
 
 
 async def cached_cover(db, url, size=1200, if_none_match=None):
@@ -28,6 +44,9 @@ async def cached_cover(db, url, size=1200, if_none_match=None):
     key = hashlib.sha256(material.encode()).hexdigest()
     memory = image_memory(db.bind)
     hit = memory.get(key)
+    if hit and hit[1] == MISSING:
+        await db.rollback()
+        return no_cover()
     if hit:
         await db.rollback()
         return response_bytes(*hit, "private, max-age=86400", "memory", if_none_match)
@@ -74,6 +93,11 @@ async def cached_cover(db, url, size=1200, if_none_match=None):
             else:
                 # Variants reuse the durable original and its cross-process fetch lease.
                 original = await cached_cover(db, url)
+                if original.status_code == 204:
+                    # The variant shares the original's answer: missing, or a transient miss.
+                    if original.headers.get("cache-control") == "no-store":
+                        raise CoverError("The original cover is temporarily unavailable")
+                    raise CoverMissing("The original cover does not exist")
                 data = await normalize_cover(original.body, size)
         except BaseException as error:
             await db.execute(
@@ -82,9 +106,14 @@ async def cached_cover(db, url, size=1200, if_none_match=None):
                 )
             )
             await db.commit()
+            if isinstance(error, CoverMissing):
+                # A definite "no such image": remember it in process memory only (at most five
+                # minutes), so a page of missing covers does not ask the cover service again.
+                memory.put(key, b"", MISSING, datetime.now(UTC) + timedelta(minutes=5))
+                return no_cover()
             if isinstance(error, CoverError):
-                # Never persist a transient failure as an empty cover.
-                raise HTTPException(404, "Cover temporarily unavailable") from error
+                # Never persist or remember a transient failure; the next view tries again.
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
             raise
         await transaction_lock(db, lease_key)
         lease = await db.get(ProviderBudget, lease_key, populate_existing=True)

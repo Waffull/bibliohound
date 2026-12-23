@@ -34,7 +34,7 @@ async def series_cover(db, owner_id, work):
     return work.cover_url
 
 
-async def series_progress(db, intent, reasons, target):
+async def series_progress(db, intent, reasons, target, *, admin: bool = True):
     """Do not leave an old source review on screen while its controller retries."""
     if target.state != "wanted" or target.attempt_id:
         return
@@ -79,7 +79,13 @@ async def series_progress(db, intent, reasons, target):
             target.message = "Searching sources for this format"
         elif progress.get("next_at"):
             target.selection_status = "waiting"
-            target.message = "No eligible source yet. Automatic search will retry."
+            # T35: say what stopped it (the last selection's own reason).
+            reason = (book.get("message") or "").strip().rstrip(".")
+            # T37 (the plain-message rule): everyone gets one plain sentence; the last
+            # selection's own text is the administrators' folded detail.
+            target.message = await _member_waiting(db, intent, target.slot)
+            if admin and reason:
+                target.details = f"Last search: {reason}."
         elif controller.status == "queued" or book.get("state") == "wanted":
             target.selection_status = "scheduled"
             target.message = "Request started. Source search is queued."
@@ -87,3 +93,24 @@ async def series_progress(db, intent, reasons, target):
             continue
         target.next_action = "none"
         return
+
+
+async def _member_waiting(db, intent, slot):
+    """The last automatic selection for this request, in one plain sentence."""
+    from app.domain import waiting_release
+
+    selected = await db.scalar(
+        select(Operation)
+        .where(
+            Operation.owner_id == intent.owner_id,
+            Operation.kind == "acquisition.auto-select",
+            Operation.payload["command"]["intent_id"].astext == str(intent.id),
+            Operation.payload["command"]["slot"].astext == slot,
+        )
+        .order_by(Operation.created_at.desc(), Operation.id.desc())
+        .limit(1)
+    )
+    word = waiting_release.MEDIUM_WORDS["audio" if slot == "audio" else "ebook"]
+    if selected is None or selected.status in {"queued", "running"}:
+        return f"Searching for this {word}; no search has finished yet."
+    return waiting_release.member_sentence(selected, word, selected.updated_at)

@@ -37,6 +37,7 @@ import BookDownloads from "../components/BookDownloads";
 import BookDetailsStatus from "../components/BookDetailsStatus";
 import BookDialog from "../components/BookDialog";
 import CatalogEditions from "../components/CatalogEditions";
+import { bookNames, requestNames } from "../statusNames";
 const BookSources = lazy(() => import("./BookSources"));
 const RelatedBooks = lazy(() => import("../components/RelatedBooks"));
 const tabs = [
@@ -75,8 +76,11 @@ function BookDetailContent({
       ? "library"
       : location.hash.slice(1);
   const selected = params.get("tab") || legacy || "overview";
+  // Members never choose a release (2026-12-14): requests find and download
+  // their own; the Sources tab is the administrators' review fallback.
+  const visibleTabs = tabs.filter(([key]) => admin || key !== "sources");
   const tab =
-    selected === "manage" || tabs.some(([key]) => key === selected)
+    selected === "manage" || visibleTabs.some(([key]) => key === selected)
       ? selected
       : "overview";
   const cache = useQueryClient();
@@ -228,9 +232,9 @@ function BookDetailContent({
         cover={cover}
         caption={
           work.availability.owned
-            ? "In your library"
+            ? requestNames.library
             : watching
-              ? "Waiting for release"
+              ? bookNames["release-day"]
               : "Saved in your catalog"
         }
         eyebrow={work.availability.owned ? "YOUR LIBRARY" : "YOUR CATALOG"}
@@ -269,12 +273,12 @@ function BookDetailContent({
         <div className="status-row">
           {work.availability.owned && (
             <span className="status owned">
-              <Check size={15} /> In library
+              <Check size={15} /> {requestNames.library}
             </span>
           )}
           {unreleased && !work.availability.owned && (
             <span className="status">
-              {watching ? "Waiting for release" : "In your catalog"}
+              {watching ? bookNames["release-day"] : "In your catalog"}
             </span>
           )}
           <LibraryFormatBadges work={work} />
@@ -299,7 +303,7 @@ function BookDetailContent({
                 following={watching}
                 workId={work.id}
                 idleLabel="Request on release day"
-                activeLabel="Waiting for release"
+                activeLabel={bookNames["release-day"]}
                 body={{
                   work_id: work.id,
                   provider: hardcover ? "hardcover" : null,
@@ -314,7 +318,7 @@ function BookDetailContent({
             ) : (
               <QuickAdd workId={work.id} />
             ))}
-          {canEdit && !unreleased && (
+          {canEdit && admin && !unreleased && (
             <Link
               className="reader-action-link source-search-action"
               to={href("sources")}
@@ -449,7 +453,7 @@ function BookDetailContent({
           links[next].click();
         }}
       >
-        {tabs.map(([key, label]) => (
+        {visibleTabs.map(([key, label]) => (
           <Link
             key={key}
             id={`tab-${key}`}
@@ -558,7 +562,7 @@ function BookDetailContent({
             </section>
           ))}
         {tab === "downloads" && <BookDownloads workId={id} />}
-        {tab === "sources" && (
+        {tab === "sources" && admin && (
           <section className="book-tab-section" aria-label="Download sources">
             <Suspense fallback={<Loading />}>
               <BookSources

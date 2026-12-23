@@ -46,7 +46,11 @@ def prowlarr_http(monkeypatch):
         if req.url.path.endswith("/download"):
             if state["redirect"]:
                 return httpx.Response(301, headers={"Location": state["redirect"]})
-            return httpx.Response(state["status"], content=state["bytes"], headers=state["headers"])
+            content = state["bytes"]
+            if isinstance(content, dict):
+                # Per-release payloads, keyed by the download URL's "link" parameter.
+                content = content[req.url.params["link"]]
+            return httpx.Response(state["status"], content=content, headers=state["headers"])
         body = (
             state["indexers"]
             if req.url.path.endswith("/indexer")

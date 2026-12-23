@@ -8,6 +8,7 @@ import { api, result, type Work } from "../api/client";
 import { Loading, Notice } from "../components";
 import type { components } from "../api/schema";
 import type { WantedVersion } from "../pages/Wanted";
+import { bookNames, requestNames } from "../statusNames";
 export default function CatalogEditions({
   work,
   request,
@@ -173,14 +174,16 @@ export default function CatalogEditions({
                         .filter(Boolean)
                         .join(" · ") || "—"}
                       {version.needs_review && (
-                        <small>Metadata needs review</small>
+                        <small>Check the metadata</small>
                       )}
                     </td>
                     <td>
                       <span
                         className={version.owned ? "status owned" : "muted"}
                       >
-                        {version.owned ? "In library" : "Not owned"}
+                        {version.owned
+                          ? requestNames.library
+                          : bookNames["not-in-library"]}
                       </span>
                     </td>
                     {request && (

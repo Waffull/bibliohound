@@ -7,6 +7,12 @@ import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
 import BookCover from "../components/BookCover";
 import DetailTabs from "../components/DetailTabs";
+import {
+  bookNames,
+  copyNames,
+  problemNames,
+  requestNames,
+} from "../statusNames";
 const FollowSettings = lazy(() => import("./FollowSettings"));
 
 type Summary = components["schemas"]["FollowSummary"];
@@ -74,8 +80,8 @@ function BookPreview({
         <p className="follow-book-date">{publication(book)}</p>
         {(book.ebook || book.audio) && (
           <p className="follow-book-owned">
-            <Check size={12} aria-hidden="true" /> In library
-            {book.stale ? " · Last known" : ""}
+            <Check size={12} aria-hidden="true" /> {requestNames.library}
+            {book.stale ? ` · ${copyNames["last-known"]}` : ""}
           </p>
         )}
         {!book.included && <p className="muted">Excluded from updates</p>}
@@ -161,13 +167,13 @@ function AuthorRow({ follow }: { follow: Summary }) {
     setSelection((old) => (old === value ? null : value));
   const busy = ["queued", "running"].includes(follow.state);
   const status = !follow.enabled
-    ? "Updates paused"
+    ? problemNames["updates-paused"]
     : busy
       ? "Updating catalog"
       : follow.state === "failed"
-        ? "Update failed"
+        ? problemNames["update-failed"]
         : !follow.complete
-          ? "Catalog needs review"
+          ? "Catalog incomplete"
           : null;
   const count = (
     value: number | null | undefined,
@@ -214,7 +220,11 @@ function AuthorRow({ follow }: { follow: Summary }) {
             </h2>
             <div className="follow-counts">
               {count(follow.total_books, "books in catalog", "all")}
-              {count(follow.library_books, "in library", "library")}
+              {count(
+                follow.library_books,
+                requestNames.library.toLowerCase(),
+                "library",
+              )}
               {count(follow.upcoming_books, "upcoming", "upcoming")}
             </div>
             {!!follow.undated_books && (
@@ -250,8 +260,8 @@ function AuthorRow({ follow }: { follow: Summary }) {
                 {follow.active
                   ? follow.mode === "automatic"
                     ? "Automatic downloads"
-                    : "Review requests"
-                  : "Downloads need review"}
+                    : "Approve each request"
+                  : "Check the download settings"}
               </p>
             )}
           </div>
@@ -305,10 +315,10 @@ function AuthorRow({ follow }: { follow: Summary }) {
               {
                 {
                   all: "All catalog books",
-                  library: "In your library",
+                  library: requestNames.library,
                   upcoming: "Upcoming books",
                   recent: "Published recently",
-                  missing: "Not in your library",
+                  missing: bookNames["not-in-library"],
                 }[selection]
               }
             </h3>
@@ -588,7 +598,9 @@ function Overview() {
                   <option value="upcoming">Upcoming releases</option>
                   <option value="recent">Published recently</option>
                   <option value="missing">Books not in library</option>
-                  <option value="paused">Updates paused</option>
+                  <option value="paused">
+                    {problemNames["updates-paused"]}
+                  </option>
                 </select>
               </label>
               <label>

@@ -62,6 +62,16 @@ FORMAT_TYPES = {
     "opus": "AUDIOBOOK",
 }
 CATALOG_PAGE_BYTES = 32 * 1024 * 1024
+# T42: fewer requests per catalog read (Grimmory caps a page at 100 by default) shorten the
+# window in which a book indexed meanwhile changes the walk; a changed walk is read again
+# after 1, 2, 4, 8 and 16 seconds.
+CATALOG_PAGE_SIZE = 100
+CATALOG_WALKS = 6
+CATALOG_SETTLE_SECONDS = 1
+
+
+class CatalogChanged(Exception):
+    """The library changed during one catalog read."""
 
 
 class GrimmoryImportConfiguration(BaseModel):
@@ -378,6 +388,7 @@ def _summary(book: dict) -> dict:
 class Grimmory(JsonEndpoint):
     kind = "grimmory"
     page_size = 20
+    catalog_page_size = CATALOG_PAGE_SIZE  # T42: requested per catalog page
 
     def __init__(self, base_url: str, credentials, *, transport=None):
         token = credentials if isinstance(credentials, str) else None
@@ -700,6 +711,28 @@ class Grimmory(JsonEndpoint):
             await self._download_catalog()
 
     async def _download_catalog(self):
+        """A consistent copy of every visible book, spooled to disk.
+
+        T42: Grimmory's legacy page walk has no fixed order and its
+        total moves while it indexes new books (its folder watcher, a library scan), so a
+        walk during a batch of imports saw "Library size changed during sync". A changed
+        walk is now started again after a short, growing pause until the library settles;
+        only a library that keeps changing raises (the caller retries with backoff)."""
+        for attempt in range(CATALOG_WALKS):
+            try:
+                await self._walk_catalog()
+                return
+            except CatalogChanged as error:
+                if attempt == CATALOG_WALKS - 1:
+                    raise AdapterError(
+                        FailureKind.UNCERTAIN, "Library size changed during sync. Try again."
+                    ) from error
+                logger.info(
+                    "Grimmory library changed during a catalog read (%s); reading again", error
+                )
+                await asyncio.sleep(CATALOG_SETTLE_SECONDS * 2**attempt)
+
+    async def _walk_catalog(self):
         self._catalog_file = tempfile.TemporaryDirectory(prefix="dewarr-inventory-")
         connection = sqlite3.connect(
             self._catalog_file.name + "/catalog.sqlite", check_same_thread=False
@@ -712,12 +745,12 @@ class Grimmory(JsonEndpoint):
                 "value TEXT NOT NULL)"
             )
             connection.execute("CREATE INDEX books_library_id ON books(library, length(id), id)")
-            page, count, total = 0, 0, None
+            page, count, total, size = 0, 0, None, None
             while True:
                 response = await self.request(
                     "GET",
                     "api/v1/books/page",
-                    params={"page": page, "size": self.page_size},
+                    params={"page": page, "size": size or self.catalog_page_size},
                     timeout_seconds=120,
                     max_bytes=CATALOG_PAGE_BYTES,
                     response_label="Grimmory inventory page",
@@ -732,13 +765,19 @@ class Grimmory(JsonEndpoint):
                     raise AdapterError(
                         FailureKind.PARSER, "Grimmory returned invalid pagination data."
                     )
+                if size is None:
+                    # Grimmory caps the page size (100 by default) and reports the one used.
+                    used = meta.get("size")
+                    size = (
+                        used
+                        if type(used) is int and 0 < used <= CATALOG_PAGE_SIZE
+                        else (CATALOG_PAGE_SIZE)
+                    )
                 if total is None:
                     total = reported
-                if total != reported or len(content) != min(self.page_size, total - count):
-                    raise AdapterError(
-                        FailureKind.UNCERTAIN, "Library size changed during sync. Try again."
-                    )
-                if pages != (total + self.page_size - 1) // self.page_size and total:
+                if total != reported or len(content) != min(size, total - count):
+                    raise CatalogChanged(f"{total} books, then {reported}")
+                if pages != (total + size - 1) // size and total:
                     raise AdapterError(
                         FailureKind.UNCERTAIN, "Grimmory returned inconsistent page counts."
                     )
@@ -759,9 +798,8 @@ class Grimmory(JsonEndpoint):
                 try:
                     await asyncio.to_thread(write_page)
                 except sqlite3.IntegrityError as error:
-                    raise AdapterError(
-                        FailureKind.UNCERTAIN, "Library pagination repeated an item."
-                    ) from error
+                    # An unordered walk repeats a book when another one is added before it.
+                    raise CatalogChanged("a book appeared twice") from error
                 count += len(content)
                 if count == total:
                     break
@@ -910,7 +948,7 @@ class Grimmory(JsonEndpoint):
     async def apply_catalog_metadata(
         self, book_id: str, facts: dict, *, observed_year: int | None = None
     ) -> None:
-        """Write Dewarr's catalog fields onto a book Grimmory has already detected.
+        """Write BiblioHound's catalog fields onto a book Grimmory has already detected.
 
         Refresh and folder watch index embedded file metadata. The sidecar file is
         not applied until this explicit update, so confirmation would otherwise

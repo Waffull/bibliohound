@@ -5,21 +5,22 @@ import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { Notice } from "../components";
 import { randomUUID } from "../randomUUID";
+import { importNames, requestNames, stepNames } from "../statusNames";
 
 type Plan = components["schemas"]["FrozenPlanView"];
 type Medium = "ebook" | "audio";
 const labels: Record<string, string> = {
-  queued: "Queued",
+  queued: stepNames.queued,
   publishing: "Publishing",
-  "awaiting-library": "Waiting for the library",
-  "awaiting-review": "Awaiting Bookdrop review",
-  "needs-link": "Bookdrop handoff needs review",
-  rejected: "Rejected · resend suppressed",
-  confirmed: "Available",
-  held: "Needs attention",
-  skipped: "Already available",
+  "awaiting-library": importNames["awaiting-library"],
+  "awaiting-review": importNames["awaiting-bookdrop"],
+  "needs-link": importNames["bookdrop-link"],
+  rejected: `${importNames.rejected} · resend suppressed`,
+  confirmed: requestNames.library,
+  held: requestNames.review,
+  skipped: requestNames.library,
   cancelling: "Stopping import",
-  "cancel-held": "Cancellation needs attention",
+  "cancel-held": requestNames.review,
   cancelled: "Stopped",
 };
 
@@ -208,7 +209,7 @@ export default function ImportExecution({
           {!executable && (
             <p className="notice">
               {compact
-                ? "Library settings need attention before this book can be added."
+                ? "Check the library settings before this book can be added."
                 : "Use a fresh conventional plan with frozen metadata and version evidence before publishing."}
             </p>
           )}
@@ -358,8 +359,9 @@ function BookdropReview({
         Review in Grimmory Bookdrop
       </a>
       <p className="muted">
-        After importing in Grimmory, sync its library in Dewarr and link the
-        reviewed copy. Leaving the queue alone does not prove it was imported.
+        After importing in Grimmory, sync its library in BiblioHound and link
+        the reviewed copy. Leaving the queue alone does not prove it was
+        imported.
       </p>
       <button
         disabled={review.isPending}

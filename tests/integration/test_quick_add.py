@@ -1,5 +1,7 @@
 # ruff: noqa: F401, F811
+import re
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -8,6 +10,7 @@ from sqlalchemy import func, select, update
 from app.db.models import (
     AcquisitionIntent,
     AcquisitionReason,
+    AcquisitionTarget,
     AssetContains,
     DownloadAttempt,
     Integration,
@@ -547,6 +550,7 @@ async def test_clicked_release_download_is_pinned_and_idempotent(
         counts = await client.get("/api/requests/counts")
         assert counts.status_code == 200, counts.text
         assert counts.json()["review"] == 1
+        await _waiting_for_release(client, database, identifier, saved["request_id"])
     else:
         assert target["attempt_state"] == "queued"
         async with database() as db, db.begin():
@@ -690,7 +694,8 @@ async def test_clicked_release_missing_torrent_route_explains_the_required_setup
     async with database() as db, db.begin():
         search = await db.get(Operation, authorized["search"])
         search.payload = {**search.payload, "profile": profiles[0]}
-    monkeypatch.setattr(automatic_selection, "matching_route", AsyncMock(return_value=None))
+    # Item 10: the dispatch-time lookup would find the configured client; fake both.
+    monkeypatch.setattr(automatic_selection, "release_route", AsyncMock(return_value=(None, None)))
     response = await client.post(
         f"/api/source-searches/{authorized['search']}/results/{authorized['result']}/download",
         headers={"Idempotency-Key": "clicked-release-missing-torrent-route"},
@@ -733,7 +738,8 @@ async def test_quick_add_searches_short_title_first_and_downloads_without_subtit
         parent = await db.get(Operation, identifier)
         search_id = UUID(parent.payload["search_id"])
     await book_sources.run(search_id, "mam")
-    assert queries == ["Harbor"]
+    # T35: title + last name finds nothing, so the title alone runs (off-ramp 1).
+    assert queries == ["Harbor Writer", "Harbor"]
     await quick_add.run(identifier)
     async with database() as db:
         parent = await db.get(Operation, identifier)
@@ -745,3 +751,108 @@ async def test_quick_add_searches_short_title_first_and_downloads_without_subtit
     assert latest.json()["status"] == "completed", latest.text
     async with database() as db:
         assert await db.scalar(select(func.count()).select_from(DownloadAttempt)) == 1
+
+
+async def _waiting_for_release(client, database, identifier, request_id):
+    """0.9.3-test.5: a search that found nothing waits; it is not review."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from app.db.models import WorkMetadataSource
+    from app.domain.selection_feedback import no_release_message
+
+    work_id = UUID((await client.get(f"/api/requests/{request_id}")).json()["work_id"])
+    async with database() as db:
+        original = await db.get(Operation, identifier)
+        saved_payload, saved_message = original.payload, original.message
+
+    async def view(audio_date, *, decisions=()):
+        async with database() as db, db.begin():
+            operation = await db.get(Operation, identifier)
+            payload = {
+                **operation.payload,
+                "command": {**operation.payload["command"], "result_id": None},
+                "decisions": list(decisions),
+            }
+            operation.payload = payload
+            operation.message = no_release_message(payload)
+            await db.execute(
+                update(WorkMetadataSource)
+                .where(WorkMetadataSource.work_id == work_id)
+                .values(accepted=False)
+            )
+            db.add(
+                WorkMetadataSource(
+                    work_id=work_id,
+                    provider="hardcover",
+                    external_id=f"editions-{audio_date}-{len(decisions)}",
+                    fetched_at=datetime.now(UTC),
+                    snapshot={
+                        "editions": [
+                            {"external_id": "e", "medium": "ebook", "release_date": "2020-01-01"},
+                            {"external_id": "a", "medium": "audio", "release_date": audio_date},
+                        ]
+                    },
+                )
+            )
+        request = (await client.get(f"/api/requests/{request_id}")).json()
+        target = next(t for t in request["targets"] if t["slot"] == "audio")
+        review = (await client.get("/api/requests?status=review")).json()["items"]
+        counts = (await client.get("/api/requests/counts")).json()
+        return target, request_id in {item["id"] for item in review}, counts["review"]
+
+    target, in_review, count = await view("2099-01-01")
+    assert target["selection_status"] == "waiting-release", target
+    # T37: one plain sentence; the rest is in the folded Details.
+    assert target["message"] == (
+        "This book isn't out as an audiobook yet (expected 2099-01-01); it will be "
+        "fetched automatically when it comes out."
+    ), target
+    assert "Available now as: ebook." in target["details"], target
+    assert not in_review and count == 0
+    target, in_review, count = await view("2021-01-01")
+    assert target["selection_status"] == "waiting", target
+    assert re.fullmatch(
+        r"No releases of this audiobook were found yet; it will be searched again "
+        r"(within the hour|after \d{4}-\d\d-\d\d \d{1,2}:\d\d [AP]M E[SD]T)\.",
+        target["message"],
+    ), target["message"]
+    assert "Last searched" in target["details"], target
+    assert not in_review and count == 0
+    # T22 (2026-12-18): releases found but none qualified also waits, says why in
+    # plain words without release names, and is not counted under Review.
+    rejected = [{"result_id": "r1", "title": "Harbor (abridged)", "reasons": ["Abridged"]}]
+    target, in_review, count = await view("2021-01-01", decisions=rejected)
+    assert target["selection_status"] == "waiting", target
+    assert "Harbor (abridged)" not in target["message"], target["message"]
+    assert target["message"].startswith(
+        "1 release of this audiobook was found but it could not be confirmed as the "
+        "requested (un)abridged version; "
+    ), target["message"]
+    assert not in_review and count == 0
+    async with database() as db, db.begin():
+        operation = await db.get(Operation, identifier)
+        operation.payload, operation.message = saved_payload, saved_message
+
+
+@pytest.mark.parametrize("saved", ["both", "either", "audio"])
+async def test_an_ebook_quick_add_leaves_the_saved_preference_alone(
+    client, database, authorized, catalog, saved
+):
+    """T44: while Quick add offers ebooks only, it always sends the ebook format."""
+    before = await save(client, {"desired_media": saved, "audio_formats": ["m4b", "mp3"]})
+    response = await add(client, catalog["work"], "ebook")
+    assert response.status_code == 202, response.text
+    async with database() as db:
+        operation = await db.get(Operation, UUID(response.json()["id"]))
+        intent = await db.get(AcquisitionIntent, UUID(operation.payload["intent_id"]))
+        assert intent.specification["mode"] == "ebook"
+        slots = list(
+            await db.scalars(
+                select(AcquisitionTarget.slot).where(AcquisitionTarget.intent_id == intent.id)
+            )
+        )
+        assert slots == ["ebook"]
+    after = (await client.get("/api/acquisition/preferences/personal")).json()
+    assert after["overrides"] == before["overrides"]

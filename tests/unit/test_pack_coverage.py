@@ -4,7 +4,7 @@ import pytest
 
 from app.adapters.mam import SourceSeries
 from app.domain import pack_coverage
-from app.domain.automatic_eligibility import collection_candidate, eligibility
+from app.domain.automatic_eligibility import NEVER_COLLECTIONS, collection_candidate, eligibility
 from app.domain.release_profiles import ReleasePreferences
 from tests.unit.test_automatic_eligibility import RULE, WORK, descriptor, release
 
@@ -101,7 +101,7 @@ def test_published_catalog_and_manifest_corroborate_children_without_granting_ow
     proof = pack_coverage.manifest(value, WORK, CATALOG, manifest, "ebook")
     assert proof["evidence"] == "catalog-and-manifest"
     assert {item["work"]["id"] for item in proof["members"]} == {"harbor", "roads"}
-    assert not eligibility(
+    assert eligibility(
         value,
         WORK,
         {**RULE, "medium": "ebook"},
@@ -109,7 +109,7 @@ def test_published_catalog_and_manifest_corroborate_children_without_granting_ow
         descriptor=manifest,
         catalog=CATALOG,
         unattended=True,
-    )
+    ) == [NEVER_COLLECTIONS]  # T37: collection releases are never downloaded
     assert eligibility(
         value,
         WORK,
@@ -255,11 +255,11 @@ def test_target_format_preference_cannot_be_satisfied_by_a_siblings_encoding():
             catalog=CATALOG,
         )
     )
-    assert not eligibility(
+    assert eligibility(
         value,
         WORK,
         RULE,
         ReleasePreferences(audio_formats=["mp3"]),
         descriptor=files,
         catalog=CATALOG,
-    )
+    ) == [NEVER_COLLECTIONS]  # T37: collection releases are never downloaded

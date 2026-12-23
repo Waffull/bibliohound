@@ -244,3 +244,18 @@ def require_member(user: CurrentUser) -> User:
 
 
 Member = Annotated[User, Depends(require_member)]
+
+# 2026-12-14 (item 2): members never choose a release; requests find and download
+# their own release. Administrators keep choosing one by hand as the review fallback.
+RELEASE_CHOICE_REFUSED = (
+    "Releases are found and downloaded automatically; only an administrator can choose one"
+)
+
+
+def require_release_choice(user: CurrentUser) -> User:
+    if user.role != "admin":
+        raise HTTPException(403, RELEASE_CHOICE_REFUSED)
+    return user
+
+
+ReleaseChooser = Annotated[User, Depends(require_release_choice)]

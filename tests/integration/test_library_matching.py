@@ -195,6 +195,47 @@ async def test_legacy_failed_lookup_is_retried_on_the_next_sync(
         assert calls
 
 
+async def test_a_book_left_unmatched_by_older_title_rules_is_retried_once(
+    client, admin, database, monkeypatch
+):
+    """Item 7 (#117): after a TITLE_MATCH_VERSION bump, a book left unmatched is tried again."""
+    from app.api.metadata import reader_lookup_identity
+    from app.domain import title_matching
+    from app.domain.library_matching import evidence_hash
+
+    await opt_in(database, admin)
+    connection = await connect(client)
+    fixture = ABSFixture({"storm": titled("storm", "Storm Front", ["Jim Butcher"])})
+    await sync(client, connection, fixture, "older-rules-sync")
+    current = title_matching.TITLE_MATCH_VERSION
+    async with database() as db, db.begin():
+        work = await db.scalar(select(Work).where(Work.title == "Storm Front"))
+        user = await db.get(User, UUID(admin["id"]))
+        identity = await reader_lookup_identity(db, user, work.id)
+        monkeypatch.setattr(title_matching, "TITLE_MATCH_VERSION", current - 1)
+        older = evidence_hash(identity)
+        monkeypatch.setattr(title_matching, "TITLE_MATCH_VERSION", current)
+        assert older != evidence_hash(identity)
+        work.metadata_fields = {
+            **work.metadata_fields,
+            "auto_match": {
+                "evidence": older,
+                "status": "unmatched",
+                "reason": "No Hardcover book matched this title and author.",
+                "candidates": [],
+            },
+        }
+    (operation,) = await match_operations(database)
+    calls = []
+    monkeypatch.setattr("app.api.metadata.provider_call", hardcover(calls))
+    await match_library(operation.id)
+    async with database() as db:
+        finished = await db.get(Operation, operation.id)
+        assert finished.status == "completed" and finished.payload["checked"] == 1
+        assert finished.payload["matched"] == 1
+        assert calls
+
+
 async def test_nothing_is_queued_when_the_admin_turns_matching_off(client, admin, database):
     await opt_in(database, admin, enabled=False)
     connection = await connect(client)

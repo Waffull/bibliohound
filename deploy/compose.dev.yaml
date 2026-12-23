@@ -1,4 +1,4 @@
-# Optional: docker compose -f compose.yaml -f deploy/compose.dev.yaml up -d --no-deps --pull always --wait dewarr
+# Optional: docker compose -f compose.yaml -f deploy/compose.dev.yaml up -d --no-deps --pull always --wait bibliohound
 services:
-  dewarr:
-    image: ghcr.io/logabell/dewarr:dev
+  bibliohound:
+    image: ghcr.io/waffull/bibliohound:dev

@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from app.domain.catalog_language import catalog_language
 from app.domain.identity import normalized
 from app.domain.narrators import embedded_names
+from app.domain.person_names import authors_agree
 from app.domain.title_matching import exact_title_key
 from app.importing.metadata import valid_isbn
 from app.importing.naming import StrictModel
@@ -42,15 +43,23 @@ def isbn_forms(value):
     return result
 
 
+# Calibre writes Kindle ASINs as MOBI-ASIN, AMAZON or AMAZON_<region> (#78), in the
+# scheme attribute or as a "scheme:value" prefix. A non-ASIN value (Calibre may store
+# a UUID in MOBI-ASIN) is simply not an identifier; it is never flagged as invalid.
+ASIN_SCHEME = r"(?:asin|mobi[-_ ]?asin|amazon(?:[-_. ](?:co[-_. ]|com[-_. ])?[a-z]{2})?)"
+_ASIN_PREFIX = rf"^(?:urn:)?{ASIN_SCHEME}\s*:\s*"
+
+
 def identifier(scheme, value):
     if not isinstance(value, str):
         return None
     value = value.strip()
-    scheme = normalized(str(scheme or "")).replace("-", "").replace("_", "")
+    raw_scheme = normalized(str(scheme or ""))
+    scheme = raw_scheme.replace("-", "").replace("_", "")
     if scheme.startswith("isbn") or re.match(r"^(?:urn:)?isbn", value, re.I):
         return ("isbn", key) if (key := isbn_key(value)) else None
-    if scheme == "asin" or re.match(r"^(?:urn:)?asin:", value, re.I):
-        key = re.sub(r"^(?:urn:)?asin:\s*", "", value.strip(), flags=re.I).upper()
+    if re.fullmatch(ASIN_SCHEME, raw_scheme) or re.match(_ASIN_PREFIX, value, re.I):
+        key = re.sub(_ASIN_PREFIX, "", value, flags=re.I).upper()
         return ("asin", key) if re.fullmatch(r"[A-Z0-9]{10}", key) else None
     if not scheme and (key := isbn_key(value)):
         return "isbn", key
@@ -59,6 +68,13 @@ def identifier(scheme, value):
 
 def catalog_identifiers(values):
     return {found for key, value in values.items() if (found := identifier(key, value))}
+
+
+# PostgreSQL forms of the ASIN scheme rules above. SQL only discovers candidates;
+# identifier() still validates each value, so a slightly wider key match is safe.
+_SQL_ASIN_SCHEME = r"(asin|mobi[-_ ]?asin|amazon([-_. ]((co|com)[-_. ])?[a-z]{2})?)"
+_SQL_ASIN_PREFIX = rf"^(urn:)?{_SQL_ASIN_SCHEME}[[:space:]]*:[[:space:]]*"
+_SQL_ASIN_KEY = r"^(asin|mobi ?asin|amazon([. ]?((co|com)[. ]?)?[a-z]{2})?)$"
 
 
 def identifier_sql(value, scheme):
@@ -71,7 +87,7 @@ def identifier_sql(value, scheme):
     prefix = (
         r"^(urn:)?isbn([-_ ]?(10|13))?[[:space:]]*:[[:space:]]*"
         if scheme == "isbn"
-        else r"^(urn:)?asin:[[:space:]]*"
+        else _SQL_ASIN_PREFIX
     )
     value = func.upper(func.regexp_replace(value, prefix, "", "i"))
     return func.regexp_replace(value, r"[[:space:]-]", "", "g") if scheme == "isbn" else value
@@ -91,7 +107,7 @@ def identifier_matches_sql(values, assertions):
     key = func.regexp_replace(key, "[-_]", "", "g")
     value = func.regexp_replace(entries.c.value, r"^[[:space:]]+|[[:space:]]+$", "", "g")
     isbn = or_(key.startswith("isbn"), value.op("~*")(r"^(urn:)?isbn"))
-    asin = ~isbn & or_(key == "asin", value.op("~*")(r"^(urn:)?asin:"))
+    asin = ~isbn & or_(key.op("~")(_SQL_ASIN_KEY), value.op("~*")(_SQL_ASIN_PREFIX))
     conditions = []
     for scheme, wanted in assertions:
         namespace = or_(isbn, key == "") if scheme == "isbn" else asin
@@ -200,6 +216,16 @@ def group_evidence(snapshot, group):
                 isinstance(value, str) and re.match(r"^(?:urn:)?(?:isbn|asin)", value.strip(), re.I)
             ):
                 issues.add("An embedded edition identifier is invalid")
+    # Files that spell the same people differently ("H.G. Wells" / "H. G. Wells")
+    # agree; keep one spelling so they are not reported as a disagreement.
+    distinct_authors = []
+    for names in sorted(authors):
+        if not any(
+            authors_agree(list(kept), list(names)) and authors_agree(list(names), list(kept))
+            for kept in distinct_authors
+        ):
+            distinct_authors.append(names)
+    authors = set(distinct_authors)
     for label, values in (
         ("title", {exact_title_key(title) for title in titles}),
         ("author", authors),

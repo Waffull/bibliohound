@@ -76,7 +76,7 @@ test("one bookshelf preserves filters and keeps library review for admins", asyn
   await expect(
     page
       .getByRole("navigation", { name: "Main navigation" })
-      .getByRole("link", { name: "Library review", exact: true }),
+      .getByRole("link", { name: /^Library review/ }),
   ).toBeVisible();
   role = "member";
   await page.goto("/review");

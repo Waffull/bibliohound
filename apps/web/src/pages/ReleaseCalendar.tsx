@@ -10,6 +10,7 @@ import { genreLabel } from "../components/DiscoveryCollections";
 import FollowRelease, { basisLabel } from "../components/FollowRelease";
 import QuickAdd from "../components/QuickAdd";
 import BookLink from "../components/BookLink";
+import { bookNames, requestNames, stepNames } from "../statusNames";
 
 type Entry = components["schemas"]["ReleaseEntry"];
 type Month = components["schemas"]["ReleaseMonth"];
@@ -135,10 +136,11 @@ function entryHref(entry: Entry) {
 }
 
 function entryStatus(entry: Entry) {
-  if (entry.in_library) return "In library";
-  if (entry.state === "available") return "Available";
-  if (entry.state === "wanted") return "Searching";
-  if (entry.state === "waiting" || entry.followed) return "Waiting for release";
+  if (entry.in_library) return requestNames.library;
+  if (entry.state === "available") return requestNames.library;
+  if (entry.state === "wanted") return stepNames.searching;
+  if (entry.state === "waiting" || entry.followed)
+    return bookNames["release-day"];
   if (entry.work_id) return "In your catalog";
   return "";
 }
@@ -252,7 +254,7 @@ function ReleaseCard({
               following={entry.followed}
               workId={entry.work_id}
               idleLabel={upcoming ? "Request on release day" : "Follow"}
-              activeLabel={upcoming ? "Waiting for release" : "Following"}
+              activeLabel={upcoming ? bookNames["release-day"] : "Following"}
               body={{
                 work_id: entry.work_id,
                 provider: entry.provider === "hardcover" ? "hardcover" : null,

@@ -429,7 +429,7 @@ test("Following shows library coverage, releases, and useful filtered books", as
   ).toBeVisible();
   await author.getByRole("button", { name: "1 in library" }).click();
   await expect(
-    author.getByRole("heading", { name: "In your library", exact: true }),
+    author.getByRole("heading", { name: "In library", exact: true }),
   ).toBeVisible();
   await expect(
     author

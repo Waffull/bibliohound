@@ -142,6 +142,19 @@ _SERIES_PREFIX = re.compile(
 _BOOK_SUFFIX = re.compile(r"^(?P<title>.+?),\s+book\s+(?P<sequence>\d{1,3})$", re.I)
 
 
+# Item 12: "The Quiet Harbor Part 1 of 3 - Alex Morgan" names one part anywhere in a
+# release name, not only at its end (an author or tag often follows it).
+_PART_ANYWHERE = re.compile(r"\bpart\s+(\d{1,2})\s+of\s+(\d{1,2})\b", re.I)
+
+
+def names_one_part(value: str | None) -> bool:
+    """A release name says it is one part of several ("Part 1 of 3"), anywhere in it."""
+    return any(
+        1 <= int(match[1]) <= int(match[2]) <= 20 and int(match[2]) >= 2
+        for match in _PART_ANYWHERE.finditer(value or "")
+    )
+
+
 @dataclass(frozen=True)
 class TitleLabels:
     title: str

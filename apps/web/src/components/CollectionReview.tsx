@@ -8,6 +8,7 @@ import { randomUUID } from "../randomUUID";
 import BookDialog from "./BookDialog";
 import BookCover from "./BookCover";
 import { transferSize } from "../pages/DownloadConstraints";
+import { requestNames } from "../statusNames";
 
 type Choice = components["schemas"]["CollectionChoice"];
 type Entry = components["schemas"]["PackContentsEntry"];
@@ -251,14 +252,14 @@ export default function CollectionReview({
           </p>
           <p className="muted collection-book-status">
             {candidate?.owned
-              ? "Already in your library"
+              ? requestNames.library
               : ready(entry)
                 ? `${files.length} ${files.length === 1 ? "file" : "files"} matched`
                 : !candidate
                   ? "Choose a book match"
                   : options.length > 1 && !recordingId
                     ? "Choose a recording"
-                    : "Files need review"}
+                    : "Check the files"}
           </p>
           <button
             className="collection-edit"
@@ -314,7 +315,7 @@ export default function CollectionReview({
                       <span className="muted">
                         {" "}
                         · {c.authors.join(", ")}
-                        {c.owned ? " · In library" : ""}
+                        {c.owned ? ` · ${requestNames.library}` : ""}
                       </span>
                     </button>
                   ))}
@@ -488,7 +489,9 @@ export default function CollectionReview({
               )}
               {owned.length > 0 && (
                 <details className="collection-unresolved">
-                  <summary>{owned.length} already in your library</summary>
+                  <summary>
+                    {owned.length} {requestNames.library.toLowerCase()}
+                  </summary>
                   {owned.filter(visible).map(renderEntry)}
                 </details>
               )}

@@ -6,6 +6,7 @@ import type { components } from "../api/schema";
 import { Empty, Loading, Notice } from "../components";
 import EnrichedBookCard from "../components/EnrichedBookCard";
 import { randomUUID } from "../randomUUID";
+import { requestNames } from "../statusNames";
 
 type Detail = components["schemas"]["ListDetail"];
 type Input = components["schemas"]["CurationInput"];
@@ -399,7 +400,9 @@ function CatalogPicker({
                       <small>
                         {work.authors.join(", ")}
                         {existing.has(work.id) ? " · In this list" : ""}
-                        {work.availability.owned ? " · In library" : ""}
+                        {work.availability.owned
+                          ? ` · ${requestNames.library}`
+                          : ""}
                       </small>
                     </span>
                   </label>

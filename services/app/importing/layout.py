@@ -58,13 +58,13 @@ def library_relative(value: str) -> None:
 
 
 def check_staging_backend(kind: str, library: Path, staging: Path, *, watcher_enabled=None) -> None:
-    if (
-        overlaps(library, staging)
-        and kind != "audiobookshelf"
-        and not (kind == "grimmory" and watcher_enabled is False)
-    ):
+    # T39: Grimmory's watcher stays on; a stored or reported "off" never allows
+    # staging inside a Grimmory library. ``watcher_enabled`` is kept for callers.
+    del watcher_enabled
+    if overlaps(library, staging) and kind != "audiobookshelf":
+        # T37: Grimmory's folder watcher stays on; staging belongs outside the
+        # library on the same share, so each finished book moves in with one rename.
         raise ValueError(
-            "Grimmory's watcher does not reliably exclude hidden staging folders. "
-            "Disable its folder watcher and allow library scans for this library-only mount, "
-            "or mount a shared parent so staging can stay outside the library."
+            "BiblioHound's staging folder is inside this Grimmory library; BiblioHound moves "
+            "staging beside the library on the same share, and the import continues after that."
         )

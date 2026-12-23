@@ -44,6 +44,39 @@ async def enable_verified_imports(db, destination, actor_id):
         # Another verified client belongs to the same enabled destination. Do not
         # invalidate downloads already using its policy generation.
         return
+    if (
+        policy
+        and policy.enabled
+        and policy.configuration.get("destination_revision")
+        and approver
+        and approver.active
+        and approver.role == "admin"
+    ):
+        # T41: the same enabled library, approved by an
+        # active administrator, verified again after its route changed (BiblioHound's own
+        # staging move, or a folder change): the approval carries over to the newly
+        # verified route. The generation stays, so imports already approved keep going;
+        # each still checks the current route when it publishes.
+        before = policy.configuration.get("destination_revision")
+        policy.configuration = {
+            "destination_revision": current.revision,
+            **approval(current.probe),
+        }
+        await db.flush()
+        db.add(
+            AuditEvent(
+                actor_id=actor_id,
+                action="organization.automatic.renewed",
+                entity_id=policy.id,
+                detail={
+                    "generation": policy.generation,
+                    "from_revision": before,
+                    "to_revision": current.revision,
+                    "via": "route-renewed",
+                },
+            )  # fmt: skip
+        )
+        return
     if not policy:
         policy = AutomaticImportPolicy(destination_id=destination.id, generation=0)
         db.add(policy)

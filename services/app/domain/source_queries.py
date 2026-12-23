@@ -20,16 +20,15 @@ def normalized_query(value):
 
 
 def default_query(work):
-    """Discover by short title; verify authors and full identity on the results.
-
-    Subtitles and author fields vary between trackers. Requiring them in the
-    search can hide the right release before matching ever gets to inspect it.
-    """
-    return optional_subtitle_base(work.title)[:300]
+    """The first pass is the main title (no marketing subtitle, no recording
+    label) plus the author's last name; never the full formatted name or a subtitle."""
+    return _title_author_query(
+        SimpleNamespace(title=optional_subtitle_base(work.title), authors=work.authors)
+    )
 
 
 def _title_author_query(work):
-    """Previous default, retained for in-flight search checkpoints.
+    """Title plus the first credited author's last name.
 
     Recording labels like "(1 of 3)" are not in release names, and a surname
     survives "J.K." versus "J. K." spellings that a full name would not.
@@ -48,24 +47,45 @@ def targeted_query(work):
     return _title_author_query(work)
 
 
-def book_queries(work, query):
-    """Broaden a default search after empty responses; preserve custom queries.
+def _plain_name(name):
+    return " ".join(name.replace(".", " ").replace(",", " ").split())
 
-    Search terms discover candidates, never establish their identity. Keep
-    content-bearing subtitles (volumes, summaries, etc.) even in the broad query.
+
+def book_passes(work, query, context=None):
+    """T35: the search passes, wide to narrow, for the default query; a custom query is
+    searched as typed. 1. main title + last name; 2. main title + full author name; 3. other
+    edition titles + last name; 4. the main title alone, last. Series names (with the series
+    preference on) are searched as their own queries by the query plan, alongside.
+    ``search_with_fallback`` stops at the first pass whose results the matcher
+    accepts, and moves on when a pass leaves nothing viable.
     """
     work = SimpleNamespace(**work)
-    if normalized_query(query) != normalized_query(_title_author_query(work)):
-        return [query]
     title = optional_subtitle_base(work.title)
-    shortened = _title_author_query(SimpleNamespace(title=title, authors=work.authors))
+    first = default_query(work)
+    legacy = {normalized_query(v) for v in (first, _title_author_query(work), title)}
+    if normalized_query(query) not in legacy:
+        return [("custom", query)]
+    authors = identity_authors(work.authors)[0]
+    passes = [("first", first)]
+    if authors:
+        passes.append(("narrow", f"{title} {_plain_name(authors[0])}"))
+    surname = authors[0].split()[-1].strip(",.") if authors and authors[0].split() else ""
+    for alternate in (context or {}).get("alternate_titles") or []:
+        alt = optional_subtitle_base(alternate)
+        passes.append(("edition", f"{alt} {surname}".strip() if surname else alt))
+    passes.append(("title", title))
     candidates, seen = [], set()
-    for value in (query, shortened, title[:300]):
+    for kind, value in passes:
         key = normalized_query(value)
         if key and key not in seen:
-            candidates.append(value)
+            candidates.append((kind, value[:300]))
             seen.add(key)
     return candidates
+
+
+def book_queries(work, query, context=None):
+    """The pass queries in order (see ``book_passes``)."""
+    return [value for _, value in book_passes(work, query, context)]
 
 
 async def edition_identifiers(db, work, medium):

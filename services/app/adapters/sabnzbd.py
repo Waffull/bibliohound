@@ -17,6 +17,7 @@ from app.adapters.contracts import (
     DownloadState,
     FailureKind,
     SubmissionReceipt,
+    transport_failure,
 )
 from app.adapters.http import configured_url
 from app.adapters.qbittorrent import absolute_path, validate_attempt_tag
@@ -204,11 +205,11 @@ class SabClient:
             async with asyncio.timeout(50):
                 response = await self.client.post("api", data=form, files=files)
         except (httpx.HTTPError, TimeoutError) as error:
+            if not mutating:
+                raise transport_failure(error, "SABnzbd") from error
             raise AdapterError(
-                FailureKind.UNCERTAIN if mutating else FailureKind.ROUTE,
-                "SABnzbd submission outcome is unknown. Reconcile before submitting again."
-                if mutating
-                else "SABnzbd could not be reached.",
+                FailureKind.UNCERTAIN,
+                "SABnzbd submission outcome is unknown. Reconcile before submitting again.",
             ) from error
         if response.status_code in {401, 403}:
             raise AdapterError(

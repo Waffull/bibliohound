@@ -6,7 +6,7 @@ export function useRequestCounts() {
     queryKey: ["requests", "counts"],
     queryFn: async ({ signal }) =>
       result(await api.GET("/api/requests/counts", { signal })),
-    refetchInterval: 5000,
-    staleTime: 3000,
+    refetchInterval: 15000,
+    staleTime: 10000,
   });
 }

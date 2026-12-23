@@ -504,7 +504,7 @@ def _private_directory(fd, path):
         raise PublicationError(
             f"Journal folder {path} must be private (0700); "
             f"current permissions are {stat.S_IMODE(info.st_mode):04o}. "
-            "Use Dewarr's protected app storage for new journals. "
+            "Use BiblioHound's protected app storage for new journals. "
             "Existing legacy journals must keep their private permissions."
         )
 
@@ -521,7 +521,7 @@ def secure_managed_directory(fd, path):
         empty = next(entries, None) is None
     if info.st_uid != os.geteuid() or not empty:
         raise PublicationError(
-            f"Cannot secure folder {path}: it must be owned by Dewarr (uid {os.geteuid()}) "
+            f"Cannot secure folder {path}: it must be owned by BiblioHound (uid {os.geteuid()}) "
             "and empty before automatic permission repair. Review its ownership, ACLs "
             "and any existing recovery files, then set private permissions (0700)."
         )
@@ -530,7 +530,7 @@ def secure_managed_directory(fd, path):
     except OSError as error:
         raise PublicationError(
             f"Cannot set private permissions (0700) on {path}. "
-            "Check the NAS ACL and mount permission settings for Dewarr's user."
+            "Check the NAS ACL and mount permission settings for BiblioHound's user."
         ) from error
     _private_directory(fd, path)
     if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
@@ -705,18 +705,63 @@ def read_receipt(staging, name):
         return None
 
 
+# What still identifies a downloaded file or folder after inspection. The device number
+# is left out on purpose: NFS, SMB, FUSE (mergerfs), btrfs subvolumes and ZFS datasets
+# get a new st_dev at every mount, so a reboot or remount between inspection and import
+# would hold every waiting download. The inode, size, mtime and the SHA-256 digest still
+# prove it is the same file; ctime is left out because adding a hardlink changes it.
+SOURCE_FILE_KEYS = ("inode", "size", "mtime_ns")
+
+
+def changed_keys(recorded, current, keys):
+    """Recorded and current values that differ, for an exact hold reason."""
+    return ", ".join(
+        f"{key} {recorded.get(key)} -> {current.get(key)}"
+        for key in keys
+        if recorded.get(key) != current.get(key)
+    )
+
+
+def same_file(fd, recorded):
+    """The file inspected as ``recorded`` (see SOURCE_FILE_KEYS: not its device number).
+
+    Every caller also checks the size and SHA-256 digest, or compares against a file
+    that was just checked that way.
+    """
+    return os.fstat(fd).st_ino == recorded["inode"]
+
+
 def checked_source(source, file, deadline):
     with beneath(source, file.source) as fd:
         before = identity(os.fstat(fd))
-        # Creating/removing a hardlink changes ctime legitimately; content and inode remain fixed.
-        keys = ("device", "inode", "size", "mtime_ns")
-        if any(before[key] != file.identity[key] for key in keys):
-            raise PublicationError("Source identity or size changed since inspection")
+        if difference := changed_keys(file.identity, before, SOURCE_FILE_KEYS):
+            raise PublicationError(
+                f"Source identity or size changed since inspection ({file.source}: {difference})"
+            )
         if digest(fd, deadline) != file.sha256:
-            raise PublicationError("Source bytes changed since inspection")
+            raise PublicationError(f"Source bytes changed since inspection ({file.source})")
         after = identity(os.fstat(fd))
-        if any(after[key] != before[key] for key in keys):
-            raise PublicationError("Source changed while being verified")
+        # Within one check the device must stay the same as well.
+        if changed_keys(before, after, ("device", *SOURCE_FILE_KEYS)):
+            raise PublicationError(f"Source changed while being verified ({file.source})")
+
+
+def check_source_folder(source, spec):
+    """Protect the download's own folder, never a shared folder around a loose file.
+
+    A torrent with its own folder keeps that folder's identity. A single-file download
+    sits loose in a category folder (for example qBittorrent's "books/ebooks") that every
+    other download in the category changes, and that may be replaced or remounted; there,
+    the file's own identity and SHA-256 digest (``checked_source``) are the guard. The
+    path itself is still opened beneath the configured root without following links.
+    """
+    if spec.source_kind == "file":
+        return
+    current = object_id(source)
+    if difference := changed_keys(spec.source_directory, current, ("inode",)):
+        raise PublicationError(
+            f"Completed-download folder identity changed ({spec.source_relative}: {difference})"
+        )
 
 
 def published_names(spec):
@@ -763,7 +808,7 @@ def verify_item(folder, spec, deadline, derived=None, receipt=None):
         with beneath(folder, file.name) as fd:
             if os.fstat(fd).st_size != file.identity["size"] or digest(fd, deadline) != file.sha256:
                 raise PublicationError("Published media does not match its frozen manifest")
-            if needs_hardlink(spec, file, receipt) and not same_object(fd, file.identity):
+            if needs_hardlink(spec, file, receipt) and not same_file(fd, file.identity):
                 raise PublicationError("Published media is not the expected hardlink")
             if spec.mode == "rename" and not seeding_same_file(fd, file.identity):
                 raise PublicationError("The library file is not the seeding copy")
@@ -829,7 +874,7 @@ def verify_resumable_stage(folder, receipt, spec, deadline):
                     info.st_size == file.identity["size"] and digest(fd, deadline) == file.sha256
                 )
                 if needs_hardlink(spec, file, receipt):
-                    if not matched or not same_object(fd, file.identity):
+                    if not matched or not same_file(fd, file.identity):
                         raise PublicationError("Staged media is not the expected hardlink")
                     continue
             elif name in generated:
@@ -988,7 +1033,7 @@ def stage_files(
                     os.fstat(current).st_size == file.identity["size"]
                     and digest(current, deadline) == file.sha256
                 ):
-                    if needs_hardlink(spec, file, receipt) and not same_object(
+                    if needs_hardlink(spec, file, receipt) and not same_file(
                         current, file.identity
                     ):
                         raise PublicationError("Staged media is not the expected hardlink")
@@ -1035,11 +1080,11 @@ def stage_files(
                 _require_free_space(staging, needed)
             else:
                 with beneath(stage, file.name) as linked:
-                    if not same_object(linked, file.identity):
+                    if not same_file(linked, file.identity):
                         raise PublicationError("Source changed while creating its hardlink")
         if not needs_hardlink(spec, file, receipt):
             with beneath(source, file.source) as original:
-                if not same_object(original, file.identity):
+                if not same_file(original, file.identity):
                     raise PublicationError("Source changed before copying")
                 output = os.open(
                     file.name,
@@ -1469,8 +1514,7 @@ def publish_item(
                 directory(spec.source_root) as source_root,
                 source_scope(source_root, spec.source_relative, spec.source_kind) as source,
             ):
-                if not same_object(source, spec.source_directory):
-                    raise PublicationError("Completed-download directory identity changed")
+                check_source_folder(source, spec)
                 for file in (*spec.files, *conversion_inputs(spec)):
                     checked_source(source, file, deadline)
                 needed = remaining_stage_bytes(staging, receipt, spec, deadline)

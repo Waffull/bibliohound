@@ -136,7 +136,7 @@ test("reuse an arbitrary library mount for both formats", async ({
   await expect(
     card.getByText("/Reading Room/.book-search-staging", { exact: true }),
   ).toBeVisible();
-  // Dewarr currently has one dark theme; native controls must stay legible
+  // BiblioHound currently has one dark theme; native controls must stay legible
   // even when the operating system requests light colors.
   for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme });

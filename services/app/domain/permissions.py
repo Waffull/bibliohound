@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
+from app.status_names import PENDING_MESSAGE
+
 ADMIN = 1 << 0
 MANAGE_USERS = 1 << 1
 MANAGE_SETTINGS = 1 << 2
@@ -27,6 +29,44 @@ BYPASS_QUOTAS = 1 << 12
 approval_dispatch = ContextVar("approval_dispatch", default=False)
 # Set while someone who can auto-download starts that download themselves.
 download_authorization = ContextVar("download_authorization", default=None)
+# Set while a request an approver approved downloads as its own owner (D8 option 2,
+# 2026-12-14); always set after request_approved() checked it in that transaction.
+approved_request = ContextVar("approved_request", default=False)
+
+
+def approved_by_approver(reasons, owner_id) -> bool:
+    """An active reason someone other than the owner approved (only request approvers
+    decide other people's requests: request_approvals.decide needs MANAGE_REQUESTS)."""
+    return any(
+        reason.active
+        and reason.approval_status == "approved"
+        and reason.decided_by is not None
+        and reason.decided_by != owner_id
+        for reason in reasons
+    )
+
+
+async def request_approved(db, intent) -> bool:
+    """D8 option 2: this request was approved for its owner, who may not auto-download.
+
+    The approval is the authority for the owner's own unattended download of exactly this
+    request, on approval and in the hourly re-search. A pending or declined active reason
+    still stops it, as require_download_allowed does.
+    """
+    from sqlalchemy import select
+
+    from app.db.models import AcquisitionReason
+
+    reasons = (
+        await db.scalars(
+            select(AcquisitionReason).where(
+                AcquisitionReason.intent_id == intent.id,
+                AcquisitionReason.active.is_(True),
+            )
+        )
+    ).all()
+    return approved_by_approver(reasons, intent.owner_id)
+
 
 CATALOG = (
     (
@@ -329,7 +369,7 @@ def apply_approval_wait(targets) -> None:
     for target in targets:
         if target.get("state") != "satisfied":
             target["state"] = "paused"
-            target["message"] = "Waiting for approval"
+            target["message"] = PENDING_MESSAGE
 
 
 def list_batch_message(count: int, waiting: int) -> str:
@@ -430,7 +470,9 @@ async def require_download_allowed(db, user, intent):
         if "pending" in statuses:
             raise HTTPException(403, "This request is waiting for approval")
         raise HTTPException(403, "This request was declined")
-    if not auto_approves(user, spec):
+    if not auto_approves(user, spec) and not (
+        intent.owner_id == user.id and approved_by_approver(reasons, intent.owner_id)
+    ):
         raise HTTPException(
             403, "Your account can request this book, but cannot start the download"
         )

@@ -53,7 +53,9 @@ def descriptor(paths):
     [
         ({"authors": ["Another writer"]}, "corroborate"),
         ({"medium": None}, "identify"),
-        ({"language": None}, "language"),
+        # T36: a name matching the catalog book is evidence of its language; a name that
+        # also names another language is not.
+        ({"language": None, "title": "Harbor German", "raw_title": "Harbor German"}, "language"),
         ({"language": "fr"}, "language"),
         ({"seeders": None}, "seeder"),
         ({"seeders": 0}, "seeder"),
@@ -90,7 +92,8 @@ def test_unknown_or_conflicting_source_facts_do_not_become_eligible(change, reas
         ("Cory Doctorow - Enshittification (sample) (epub)", [], False),
         ("Cory Doctorow - Enshittification (retail) (epub)", ["Other Writer"], False),
         ("Other Writer - Enshittification.2025.RETAIL.EPUB", [], False),
-        ("Doctorow Cory - Enshittification (2025)", [], False),
+        # T35 (12-09: name word order does not matter): surname first is the author.
+        ("Doctorow Cory - Enshittification (2025)", [], True),
         ("Cory Doctorow - Enshittification.2025.RETAIL.EPUB", ["Other Writer"], False),
         ("Cory Doctorow - Enshittification summary.2025.RETAIL.EPUB", [], False),
         ("Cory Doctorow - Enshittification sample.2025.RETAIL.EPUB", [], False),
@@ -214,7 +217,8 @@ def test_numbered_partial_markers_prevent_automatic_ebook_selection(warning, evi
         ("Mel Robbins - The Let Them Theory: A Life Changing Tool [EPUB]", True),
         ("Mel Robbins - The Let Them Theory — A Life Changing Tool", True),
         ("Other Writer - The Let Them Theory: A Life Changing Tool", False),
-        ("Robbins Mel - The Let Them Theory: A Life Changing Tool", False),
+        # T31: surname-first credits name the author ("Feist Raymond E - ...").
+        ("Robbins Mel - The Let Them Theory: A Life Changing Tool", True),
         ("Mel Robbins - The Let Them Theory Workbook: A Life Changing Tool", False),
         ("Mel Robbins - The Let Them Theory- A Summary", False),
         ("Mel Robbins - The Let Them Theory: Workbook", False),
@@ -239,7 +243,17 @@ def test_indexer_descriptive_subtitle_with_exact_author(title, allowed):
     )
     reasons = eligibility(
         value,
-        {"title": "The Let Them Theory", "authors": ["Mel Robbins"]},
+        {
+            "title": "The Let Them Theory",
+            "authors": ["Mel Robbins"],
+            # T31: a subtitle in the name must be an edition's (2026-12-20).
+            "match_context": {
+                "alternate_titles": [
+                    "The Let Them Theory: A Life Changing Tool That Millions of People "
+                    "Can't Stop Talking About"
+                ]
+            },
+        },
         {**RULE, "medium": "ebook", "language": None},
         ReleasePreferences(),
     )
@@ -556,3 +570,26 @@ def test_language_requirement_uses_catalog_boundary_not_a_title_word(postfix, al
         unattended=True,
     )
     assert (not reasons) is allowed, reasons
+
+
+@pytest.mark.parametrize(
+    "raw_title,catalog_title,skipped",
+    [
+        ("The Quiet Harbor Part 1 of 3 - Alex Morgan", "The Quiet Harbor", True),
+        ("The Quiet Harbor (Part 2 of 2) [epub]", "The Quiet Harbor", True),
+        ("The Quiet Harbor - Alex Morgan", "The Quiet Harbor", False),
+        ("The Quiet Harbor, Part 1 of 2 - Alex Morgan", "The Quiet Harbor, Part 1 of 2", False),
+    ],
+)
+def test_a_release_naming_one_part_is_not_selected(raw_title, catalog_title, skipped):
+    """Item 12 at selection: "Part 1 of 3" anywhere in the release name is one part of
+    the book, so it is not downloaded (the import holds it too), unless the catalog book
+    is itself that part."""
+    from app.domain.automatic_eligibility import eligibility
+    from app.domain.release_profiles import ReleasePreferences
+
+    value = release().model_copy(update={"raw_title": raw_title})
+    reasons = eligibility(
+        value, {"title": catalog_title, "authors": value.authors}, RULE, ReleasePreferences()
+    )
+    assert ("The source labels this release as partial content" in reasons) is skipped

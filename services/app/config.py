@@ -39,11 +39,20 @@ class Settings(BaseSettings):
     release_repository: str = ""
     recovery_mode: bool = False
     download_dispatch_enabled: bool = True
+    # Fork item 4 (D8): re-search waiting requests. 0 hours turns it off.
+    wanted_research_hours: int = Field(default=20, ge=0)
+    wanted_research_batch: int = Field(default=10, ge=1, le=100)
+    # T22 (2026-12-18): times shown in request text, e.g. "2026-12-18 9:23 AM EST"
+    # (EST or EDT as daylight saving applies on that date). Any IANA zone name.
+    display_timezone: str = "America/New_York"
     db_pool_size: int = 5
     hardcover_url: str = "https://api.hardcover.app"
     openlibrary_url: str = "https://openlibrary.org"
     audible_region: str = "us"
     metadata_proxy_url: SecretStr | None = None
+    # T40: contact (a URL or an email) added to the User-Agent, as
+    # Wikimedia's User-Agent policy asks of automated clients. Unset: the project's address.
+    metadata_contact: str | None = None
     custom_metadata_url: str | None = None
     custom_metadata_token: SecretStr | None = None
     nyt_api_key: SecretStr | None = None

@@ -148,25 +148,152 @@ async def inherit(db, user, spec, profile, options, *, include_fallback=True):
     ), origins
 
 
+# Item 10: one place decides which client a protocol's releases go to, and says why not.
+PROTOCOL_NAMES = {"torrent": "torrent", "nzb": "Usenet"}
+CLIENT_NAMES = {
+    "qbittorrent": "qBittorrent",
+    "transmission": "Transmission",
+    "deluge": "Deluge",
+    "rtorrent": "rTorrent",
+    "sabnzbd": "SABnzbd",
+    "nzbget": "NZBGet",
+}
+
+
+def client_label(row):
+    kind = CLIENT_NAMES.get(row.kind, row.kind)
+    return kind if not row.name or row.name == kind else f'{kind} "{row.name}"'
+
+
+async def all_clients(db):
+    """Every saved download client, enabled or not (for naming the failed check)."""
+    from sqlalchemy import select
+
+    from app.db.models import Integration
+    from app.domain.downloaders import TRANSFER_KINDS
+
+    return list(
+        await db.scalars(
+            select(Integration)
+            .where(
+                Integration.kind.in_(TRANSFER_KINDS),
+                Integration.owner_id.is_(None),
+                Integration.deleted_at.is_(None),
+            )
+            .order_by(Integration.created_at, Integration.id)
+        )
+    )
+
+
+class RouteRefusal(Exception):
+    """A protocol's client cannot take a release; ``reason`` names the failed check."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def protocol_client(db, preferences, wanted, *, exclude=None):
+    """The ready client for ``wanted`` ("torrent" or "nzb") under these preferences.
+
+    Checks, in order, each with its own refusal: a client is chosen (saved default or
+    the only enabled one), it exists, it is enabled, it is connected, it is of that
+    protocol, and its download folder maps to one import source.
+    """
+    from app.domain.downloader_defaults import configured_clients
+
+    name = PROTOCOL_NAMES[wanted]
+    other_id = await protocol_default(db, preferences, wanted)
+    if not other_id:
+        enabled = [
+            row for row in await configured_clients(db) if client_protocol(row.kind) == wanted
+        ]
+        if not enabled:
+            disabled = [
+                row
+                for row in await all_clients(db)
+                if client_protocol(row.kind) == wanted and not row.enabled
+            ]
+            if disabled:
+                raise RouteRefusal(
+                    f"{client_label(disabled[0])} is disabled. Enable it in Settings → "
+                    "Download clients."
+                )
+        if enabled:
+            raise RouteRefusal(
+                f"No default {name} download client is chosen and {len(enabled)} {name} "
+                f"clients are enabled. Choose the default {name} downloader in Settings."
+            )
+        raise RouteRefusal(
+            f"No {name} download client is set up. Add and test one in Settings → Download clients."
+        )
+    if exclude is not None and other_id == exclude:
+        raise RouteRefusal(f"The default {name} download client is the run's primary client")
+    try:
+        other = await connection_or_404(db, other_id)
+    except HTTPException as error:
+        raise RouteRefusal(
+            f"The default {name} download client was deleted. Choose another in Settings."
+        ) from error
+    label = client_label(other)
+    if client_protocol(other.kind) != wanted:
+        raise RouteRefusal(
+            f"The default {name} download client, {label}, is not a {name} client. "
+            "Choose a matching client in Settings."
+        )
+    if not other.enabled:
+        raise RouteRefusal(f"{label} is disabled. Enable it in Settings → Download clients.")
+    if other.status != "connected":
+        detail = f": {other.last_error}" if other.last_error else ""
+        raise RouteRefusal(
+            f"{label} is not connected (status {other.status}{detail}). "
+            "Test it in Settings → Download clients."
+        )
+    try:
+        mapped_path(other, other.config["save_path"], await import_sources(db))
+    except (HTTPException, KeyError) as error:
+        detail = getattr(error, "detail", "no download folder is saved")
+        raise RouteRefusal(
+            f"{label}'s download folder ({other.config.get('save_path') or 'not set'}) is "
+            f"not mapped to an import source: {detail}"
+        ) from error
+    return other
+
+
+async def client_route(db, user, preferences, wanted, destination_id, revision):
+    """Today's ``wanted`` client for this library destination, verified and approved.
+
+    The destination and its revision stay those the run approved, so the stored
+    automatic-import approval stays valid (``automatic_dispatch.require_selection``).
+    """
+    client = await protocol_client(db, preferences, wanted)
+    label = client_label(client)
+    mapping = mapped_path(client, client.config["save_path"], await import_sources(db))
+    destination = await db.get(ImportDestination, destination_id, populate_existing=True)
+    folder = destination.backend_path if destination else str(destination_id)
+    if not destination or not await verified_destination(
+        db, user, destination.medium, mapping, destination_id
+    ):
+        raise RouteRefusal(
+            f"The library folder {folder} is not verified for {label}'s download folder. "
+            "Use Verify in Settings → Libraries."
+        )
+    try:
+        await approve_route(db, user.id, destination_id, revision, mapping=mapping)
+    except HTTPException as error:
+        raise RouteRefusal(f"Library folder {folder} with {label}: {error.detail}") from error
+    return client
+
+
 async def other_client(db, preferences, primary):
     protocol = client_protocol(primary.kind)
     if protocol == "soulseek":
         return None
     wanted = "nzb" if protocol == "torrent" else "torrent"
-    other_id = await protocol_default(db, preferences, wanted)
-    if not other_id or other_id == primary.id:
-        return None
     try:
-        other = await connection_or_404(db, other_id)
-    except HTTPException:
+        return await protocol_client(db, preferences, wanted, exclude=primary.id)
+    except RouteRefusal:
         return None
-    if not other.enabled or other.status != "connected" or client_protocol(other.kind) != wanted:
-        return None
-    try:
-        mapped_path(other, other.config["save_path"], await import_sources(db))
-    except HTTPException:
-        return None
-    return other
 
 
 async def verified_destination(db, user, medium, mapping, destination_id):
@@ -227,6 +354,7 @@ def permitted(user):
     from app.domain.permissions import (
         MANAGE_REQUESTS,
         approval_dispatch,
+        approved_request,
         auto_approves,
         automation_allowed,
         download_authorization,
@@ -239,7 +367,7 @@ def permitted(user):
         and user
         and user.active
         and user.role != "viewer"
-        and auto_approves(user, spec)
+        and (auto_approves(user, spec) or approved_request.get())
     ):
         return
     if (

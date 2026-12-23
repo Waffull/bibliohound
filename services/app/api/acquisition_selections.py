@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
 from app.adapters.contracts import AdapterError
-from app.api.dependencies import Database, Member
+from app.api.dependencies import Database, Member, ReleaseChooser
 from app.api.metadata import adapter_http_error
 from app.config import get_settings
 from app.db.models import AcquisitionSelection, ImportDestination, Integration, Library
@@ -111,9 +111,29 @@ class DestinationChoice(BaseModel):
     source_keys: list[str] = Field(default_factory=list)
 
 
+class FolderReadiness(BaseModel):
+    destination_id: UUID
+    name: str
+    ready: bool
+    reason: str | None = None
+
+
+class ProtocolReadiness(BaseModel):
+    """Item 10: whether releases of one type can download now, or the failed check."""
+
+    protocol: Literal["torrent", "nzb"]
+    client_id: UUID | None = None
+    client_name: str | None = None
+    ready: bool
+    reason: str | None = None
+    folders: list[FolderReadiness] = Field(default_factory=list)
+
+
 class SelectionOptions(BaseModel):
     downloaders: list[DownloaderChoice]
     destinations: list[DestinationChoice]
+    # Administrators only (reasons can name client errors); empty for everyone else.
+    protocols: list[ProtocolReadiness] = Field(default_factory=list)
 
 
 async def view(db, row):
@@ -156,7 +176,7 @@ async def pack_preview(selection_id: UUID, user: Member, db: Database):
 async def prepare_pack(
     selection_id: UUID,
     body: ManualPackInput,
-    user: Member,
+    user: ReleaseChooser,
     db: Database,
     idempotency_key: str = Header(min_length=8, max_length=200),
 ):
@@ -231,13 +251,70 @@ async def options(user: Member, db: Database):
                 source_keys=source_keys,
             )
         )
-    return SelectionOptions(downloaders=downloaders, destinations=destinations)
+    return SelectionOptions(
+        downloaders=downloaders,
+        destinations=destinations,
+        protocols=await protocol_readiness(db, user, destinations) if user.role == "admin" else [],
+    )
+
+
+async def protocol_readiness(db, user, destinations):
+    """Per release type: today's client and, per library folder, the check that fails."""
+    from app.domain.automatic_routes import (
+        RouteRefusal,
+        client_label,
+        client_route,
+        protocol_client,
+    )
+    from app.domain.release_profiles import profile_snapshot
+
+    preferences = (await profile_snapshot(db, user.id)).preferences
+    result = []
+    for protocol in ("torrent", "nzb"):
+        try:
+            client = await protocol_client(db, preferences, protocol)
+        except RouteRefusal as refusal:
+            result.append(ProtocolReadiness(protocol=protocol, ready=False, reason=refusal.reason))
+            continue
+        folders = []
+        for destination in destinations:
+            try:
+                await client_route(
+                    db, user, preferences, protocol, destination.id, destination.revision
+                )
+                folders.append(
+                    FolderReadiness(
+                        destination_id=destination.id, name=destination.name, ready=True
+                    )
+                )
+            except RouteRefusal as refusal:
+                folders.append(
+                    FolderReadiness(
+                        destination_id=destination.id,
+                        name=destination.name,
+                        ready=False,
+                        reason=refusal.reason,
+                    )
+                )
+        result.append(
+            ProtocolReadiness(
+                protocol=protocol,
+                client_id=client.id,
+                client_name=client_label(client),
+                ready=any(folder.ready for folder in folders),
+                reason=None
+                if any(folder.ready for folder in folders)
+                else "No library folder is ready for this client",
+                folders=folders,
+            )
+        )
+    return result
 
 
 @router.post("", response_model=SelectionView, status_code=201)
 async def create(
     body: SelectionInput,
-    user: Member,
+    user: ReleaseChooser,
     db: Database,
     idempotency_key: str = Header(min_length=8, max_length=200),
 ):

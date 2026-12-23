@@ -170,7 +170,7 @@ async def test_usenet_grab_is_sent_to_nzbget_once(
     assert calls.count("append") == 1
     async with database() as db:
         attempt = await db.get(DownloadAttempt, UUID(saved["id"]))
-        assert attempt.state == "uncertain"
+        assert attempt.state == "submitting"
         assert attempt.receipt["external_ids"] == ["42"]
         assert attempt.inspection_id is None
     phase = "UNPACKING"

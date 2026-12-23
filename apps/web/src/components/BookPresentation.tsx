@@ -5,6 +5,7 @@ import type { components } from "../api/schema";
 import BookCover from "./BookCover";
 import { languageName } from "./LanguageSelect";
 import { HardcoverRating } from "./BookReaderDetails";
+import { requestNames } from "../statusNames";
 
 type ReaderDetails = components["schemas"]["ReaderDetails"];
 
@@ -137,7 +138,7 @@ export function BookHero({
           <p className="narrator-line">
             {work.availability.parts_owned} of {work.availability.parts_total}{" "}
             {work.availability.parts_medium === "ebook" ? "ebook" : "audiobook"}{" "}
-            parts in your library ·{" "}
+            parts {requestNames.library.toLowerCase()} ·{" "}
             <Link to={`/books/${work.id}?tab=library`}>see which</Link>
           </p>
         )}

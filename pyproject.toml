@@ -1,6 +1,6 @@
 [project]
 name = "dewarr"
-version = "0.3.9"
+version = "1.0.0"
 description = "Self-hosted book discovery, curation and acquisition"
 requires-python = ">=3.13,<3.14"
 license = "MIT"
@@ -57,6 +57,8 @@ testpaths = [
   "tests/integration/test_queue.py",
   "tests/integration/test_download_fulfillment.py",
   "tests/unit/test_security.py",
+  # The import corpus: every matching/import change must pass it.
+  "tests/corpus",
 ]
 pythonpath = ["."]
 asyncio_mode = "auto"

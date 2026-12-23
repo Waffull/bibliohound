@@ -1,6 +1,7 @@
 import { CircleAlert, CircleCheck, LoaderCircle } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { components } from "../api/schema";
+import { requestNames, requestStatusName } from "../statusNames";
 
 export default function QuickAddStatus({
   receipt,
@@ -40,7 +41,7 @@ export default function QuickAddStatus({
         : noMatch
           ? "No matching download found for one or more requested formats. Your request is saved."
           : held
-            ? "Open downloads to see what needs attention."
+            ? "Open Requests to see why it stopped."
             : receipt?.message;
   const Icon = active ? LoaderCircle : held ? CircleAlert : CircleCheck;
   const slots = [...new Set(checks.map((check) => check.slot))];
@@ -71,9 +72,9 @@ export default function QuickAddStatus({
             : active
               ? "Finding your download"
               : held
-                ? "Request needs attention"
+                ? `Request: ${requestStatusName(receipt?.request_status ?? "review")}`
                 : receipt?.message?.startsWith("Already available")
-                  ? "In library"
+                  ? requestNames.library
                   : /queued/i.test(receipt?.message || "")
                     ? "Downloads queued"
                     : "Request saved"}

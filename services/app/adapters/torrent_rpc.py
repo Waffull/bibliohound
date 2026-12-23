@@ -5,7 +5,7 @@ import json
 
 import httpx
 
-from app.adapters.contracts import AdapterError, FailureKind
+from app.adapters.contracts import AdapterError, FailureKind, transport_failure
 from app.adapters.qbittorrent import MAX_RESPONSE, QbitState, absolute_path, hash_value
 
 
@@ -56,8 +56,10 @@ class RpcTransport:
                 f"{self.name} returned invalid RPC evidence.",
             ) from exc
         except (httpx.HTTPError, TimeoutError) as exc:
+            if not mutating:
+                raise transport_failure(exc, self.name) from exc
             raise AdapterError(
-                FailureKind.UNCERTAIN if mutating else FailureKind.ROUTE,
+                FailureKind.UNCERTAIN,
                 f"{self.name} could not be reached; reconcile uncertain submissions.",
             ) from exc
 
@@ -88,6 +90,8 @@ def verify_untagged(states: list[QbitState], *, hashes, save_path, category, **k
     ):
         raise AdapterError(
             FailureKind.UNCERTAIN,
-            "Transfer identity or recorded destination differs; it was not adopted.",
+            "Download not started: the download client has a transfer with this name that "
+            "BiblioHound did not create (different files or folder), so BiblioHound left it alone. "
+            "Remove or rename that transfer in the download client, then search again.",
         )
     return state.model_copy(update={"association_verified": True})

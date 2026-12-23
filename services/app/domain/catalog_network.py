@@ -34,6 +34,18 @@ class _CatalogLogFilter(logging.Filter):
 logging.getLogger("httpx").addFilter(_CatalogLogFilter())
 
 
+SERVICE_NAMES = {
+    "hardcover": "Hardcover",
+    "openlibrary": "Open Library",
+    "audible": "Audible",
+    "audible-storefront": "Audible",
+    "audnexus": "Audnexus",
+    "wikidata": "Wikidata",
+    "nyt": "The New York Times",
+    "custom": "The custom metadata source",
+}
+
+
 def catalog_endpoint(provider):
     settings = get_settings()
     from app.adapters.audible import MARKETPLACES
@@ -44,6 +56,8 @@ def catalog_endpoint(provider):
         "audible": f"https://api.audible.{MARKETPLACES[settings.audible_region]}",
         "audible-storefront": f"https://www.audible.{MARKETPLACES[settings.audible_region]}",
         "audnexus": "https://api.audnex.us",
+        # T39: series positions when Hardcover and Audible have none.
+        "wikidata": "https://query.wikidata.org",
         "nyt": "https://api.nytimes.com",
         "custom": settings.custom_metadata_url,
     }
@@ -107,6 +121,7 @@ class CatalogGateway:
             proxy=settings.metadata_proxy_url.get_secret_value()
             if settings.metadata_proxy_url
             else None,
+            service=SERVICE_NAMES.get(provider, provider),
         )
         self.provider, self.scope, self.force = provider, scope, force
         digest = hmac.new(
@@ -190,6 +205,8 @@ class CatalogGateway:
                 delay = retry_delay(self.http.response_headers, datetime.now(UTC))
                 if error.kind == FailureKind.RATE_LIMIT:
                     delay = max(delay, 60)
+                if error.kind == FailureKind.PERMISSION and self.provider == "wikidata":
+                    delay = max(delay, 6 * 3600)  # T41: a refusal is not retried for 6 hours
                 await self.cooldown(delay)
                 if delay:
                     error.retry_after = max(error.retry_after or 0, math.ceil(delay))

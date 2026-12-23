@@ -11,7 +11,7 @@ SHA = "a" * 40
 OTHER_SHA = "b" * 40
 DIGEST = "sha256:" + "c" * 64
 OTHER_DIGEST = "sha256:" + "d" * 64
-REPO = "logabell/dewarr"
+REPO = "Waffull/bibliohound"
 EXPECTED = {
     "schema": 1,
     "repository": REPO,
@@ -164,11 +164,16 @@ def test_main_only_updates_edge_and_superseded_main_updates_no_channels():
 
 def test_old_release_cannot_downgrade_latest_and_semver_sort_is_numeric():
     tags = ["v0.2.3", "v0.2.10", "v0.3.0-rc.1", "not-a-release"]
-    assert release.channel_tags("refs/tags/v0.2.3", "v0.2.3", SHA, SHA, tags) == ["v0.2.3"]
+    assert release.channel_tags("refs/tags/v0.2.3", "v0.2.3", SHA, SHA, tags) == ["0.2.3"]
     assert release.channel_tags("refs/tags/v0.2.10", "v0.2.10", SHA, SHA, tags) == [
-        "v0.2.10",
+        "0.2.10",
+        "0.2",
+        "0",
         "latest",
     ]
+    # A fix for an older line moves that line's tags only.
+    tags = ["v1.0.0", "v1.1.0", "v2.0.0"]
+    assert release.channel_tags("refs/tags/v1.0.1", "v1.0.1", SHA, SHA, tags) == ["1.0.1", "1.0"]
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/dev", "refs/tags/v0.2.2", "refs/tags/v0.2.3;bad"])
@@ -181,7 +186,7 @@ def test_existing_version_cannot_be_overwritten_by_rebuilt_candidate():
     read = Mock(side_effect=[MANIFEST, {**MANIFEST, "digest": OTHER_DIGEST}])
     run = Mock()
     with pytest.raises(ValueError, match="immutable"):
-        release.promote(RECORD, ["v0.2.3", "latest"], run, read)
+        release.promote(RECORD, ["0.2.3", "latest"], run, read)
     run.assert_not_called()
 
 
@@ -189,10 +194,10 @@ def test_existing_version_cannot_be_overwritten_by_rebuilt_candidate():
 def test_promotion_and_retry_copy_only_the_verified_digest(existing):
     read = Mock(side_effect=[MANIFEST, existing, MANIFEST, MANIFEST])
     run = Mock()
-    release.promote(RECORD, ["v0.2.3", "latest"], run, read)
+    release.promote(RECORD, ["0.2.3", "latest"], run, read)
     assert [call.args[-1] for call in run.call_args_list] == [RECORD["image"] + "@" + DIGEST] * 2
     assert [call.args[-2] for call in run.call_args_list] == [
-        RECORD["image"] + ":v0.2.3",
+        RECORD["image"] + ":0.2.3",
         RECORD["image"] + ":latest",
     ]
 
@@ -200,7 +205,7 @@ def test_promotion_and_retry_copy_only_the_verified_digest(existing):
 def test_partial_publication_failure_stops_before_latest():
     run = Mock(side_effect=RuntimeError("registry unavailable"))
     with pytest.raises(RuntimeError):
-        release.promote(RECORD, ["v0.2.3", "latest"], run, Mock(side_effect=[MANIFEST, None]))
+        release.promote(RECORD, ["0.2.3", "latest"], run, Mock(side_effect=[MANIFEST, None]))
     assert run.call_count == 1
 
 
@@ -212,11 +217,11 @@ def test_registry_errors_cannot_be_confused_with_missing_version(monkeypatch, er
         subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 1, "", error))
     )
     with pytest.raises(RuntimeError):
-        release.inspect("ghcr.io/logabell/dewarr:v0.2.3", missing_ok=True)
+        release.inspect("ghcr.io/waffull/bibliohound:0.2.3", missing_ok=True)
 
 
 def test_explicit_missing_manifest_allows_new_version(monkeypatch):
-    ref = "ghcr.io/logabell/dewarr:v0.2.3"
+    ref = "ghcr.io/waffull/bibliohound:0.2.3"
     monkeypatch.setattr(
         subprocess,
         "run",

@@ -106,7 +106,19 @@ test("requests show transfer telemetry, review actions and counts in compact row
   });
   await page.route("**/api/requests/counts", (route) =>
     route.fulfill({
-      json: { pending: 1, downloading: 1, review: 1, active: 3 },
+      json: {
+        pending: 1,
+        waiting: 2,
+        stuck: 0,
+        review: 1,
+        attention: 4,
+        library: 1,
+        downloading: 1,
+        declined: 0,
+        withdrawn: 0,
+        active: 4,
+        sidebar_status: "attention",
+      },
     }),
   );
   await page.route(/\/api\/requests(?:\?|$)/, (route) => {
@@ -114,6 +126,7 @@ test("requests show transfer telemetry, review actions and counts in compact row
       request("download", "Project Hail Mary", {
         attempt_id: "transfer",
         attempt_state: attemptState,
+        status: attemptState === "uncertain" ? "stuck" : attemptState,
         attempt_message:
           attemptState === "queued"
             ? "Waiting for free disk space after existing reservations and reserve"
@@ -128,6 +141,7 @@ test("requests show transfer telemetry, review actions and counts in compact row
       request("review", "The Martian", {
         attempt_id: "held",
         attempt_state: "complete",
+        status: "review",
         progress: 1,
         needs_review: true,
         import_state: "held",
@@ -135,6 +149,13 @@ test("requests show transfer telemetry, review actions and counts in compact row
         can_recheck: true,
         can_view_download_history: true,
         review_message: "Files need review",
+        hold: {
+          stage: "import",
+          code: "file-identity",
+          reason:
+            'Embedded authors are missing or differ (file authors: "Andy Weir, Other Writer")',
+          fix: "Check in file review whether these files are the requested book; import or reject",
+        },
       }),
       {
         ...request("fulfilled", "Artemis", {
@@ -142,6 +163,7 @@ test("requests show transfer telemetry, review actions and counts in compact row
           next_action: "book",
           attempt_id: "finished",
           attempt_state: "complete",
+          status: "library",
           progress: 1,
           can_recheck: true,
           can_cancel: true,
@@ -222,9 +244,13 @@ test("requests show transfer telemetry, review actions and counts in compact row
   libraryCoverAvailable = false;
   catalogCover = "https://assets.hardcover.app/editions/retry.jpg";
   await page.reload();
-  await expect(cover).toHaveJSProperty("naturalWidth", 200);
-  expect(transientCoverAttempts).toBe(2);
-  await expect(review).toContainText("Needs review");
+  // Item 13: a failed cover is never asked for again on this page (no retry); the
+  // card shows its no-cover placeholder instead.
+  await expect.poll(() => transientCoverAttempts).toBe(1);
+  await expect(cover).toHaveCount(0);
+  await page.waitForTimeout(500);
+  expect(transientCoverAttempts).toBe(1);
+  await expect(review).toContainText("Download review");
   await expect(
     review.getByRole("link", { name: "Review files" }),
   ).toHaveAttribute("href", "/organization/inspections?inspection=inspection");
@@ -232,8 +258,8 @@ test("requests show transfer telemetry, review actions and counts in compact row
   await expect(
     page
       .getByRole("navigation", { name: "Main navigation" })
-      .getByRole("link", { name: "Requests", exact: true }),
-  ).toContainText("3");
+      .getByRole("link", { name: /^Requests/ }),
+  ).toContainText("4");
   const filters = page.getByRole("navigation", { name: "Request filters" });
   await expect(
     filters.getByRole("link", { name: "Download review", exact: true }),
@@ -244,7 +270,7 @@ test("requests show transfer telemetry, review actions and counts in compact row
     downloading.getByRole("button", { name: /^Recheck/ }),
   ).toHaveCount(0);
   await expect(review).toContainText("Download complete");
-  await expect(fulfilled).toContainText("Verified in library");
+  await expect(fulfilled).toContainText("In library");
   const ledger = await table.boundingBox();
   expect(ledger!.x + ledger!.width).toBeLessThanOrEqual(1440);
   await expect(table.getByRole("button", { name: /^Actions for/ })).toHaveCount(
@@ -272,21 +298,21 @@ test("requests show transfer telemetry, review actions and counts in compact row
   await expect(downloading).not.toContainText("Connecting");
   await expect(downloading).not.toContainText("2.4 MiB/s");
   attemptState = "uncertain";
-  await expect(downloading).toContainText("Download needs attention", {
+  await expect(downloading).toContainText("Stuck", {
     timeout: 10000,
   });
   await expect(downloading).not.toContainText("Connecting");
   await expect(downloading).not.toContainText("2.4 MiB/s");
   await downloading
     .getByRole("button", {
-      name: "Download needs attention: Project Hail Mary audiobook request details",
+      name: "Stuck: Project Hail Mary audiobook request details",
     })
     .click();
   await expect(downloading).toContainText("Submission is not yet visible");
   await expect(downloading).not.toContainText("Ebook-only diagnostic");
   await downloading
     .getByRole("button", {
-      name: "Download needs attention: Project Hail Mary audiobook request details",
+      name: "Stuck: Project Hail Mary audiobook request details",
     })
     .click();
   attemptState = "downloading";
@@ -297,10 +323,17 @@ test("requests show transfer telemetry, review actions and counts in compact row
   });
   await review
     .getByRole("button", {
-      name: "Needs review: The Martian audiobook request details",
+      name: "Download review: The Martian audiobook request details",
     })
     .click();
   await expect(review).toContainText("Files need review");
+  // 0.9.3: every hold says the stage, the exact reason and the fix.
+  await expect(review).toContainText(
+    'Stopped at import: Embedded authors are missing or differ (file authors: "Andy Weir, Other Writer").',
+  );
+  await expect(review).toContainText(
+    "To fix: Check in file review whether these files are the requested book; import or reject.",
+  );
   await review
     .getByText("Download history and recovery", { exact: true })
     .click();

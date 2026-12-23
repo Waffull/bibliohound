@@ -11,7 +11,15 @@ import pytest
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.models import LibraryAsset, ProviderObject, Version, Work, WorkMetadataSource
+from app.db.models import (
+    ImportEntry,
+    LibraryAsset,
+    ProviderObject,
+    Version,
+    Work,
+    WorkMetadataSource,
+)
+from app.importing import execution
 from tests.integration.test_import_destinations import route as destination_route  # noqa: F401
 from tests.integration.test_import_execution import ready_route  # noqa: F401
 from tests.integration.test_import_execution import start as start_import
@@ -105,6 +113,15 @@ async def test_five_book_author_subset_imports_individually_without_filling_auth
     assert response.status_code == 202, response.text
     import_id = response.json()["id"]
     await run_worker()
+    # T42: one library scan after a batch; the other books are confirmed by their next check.
+    async with database() as db:
+        waiting = list(
+            await db.scalars(
+                select(ImportEntry.operation_id).where(ImportEntry.state == "awaiting-library")
+            )
+        )
+    for operation_id in waiting:
+        await execution.execute(operation_id)
     result = (await client.get(f"/api/organization/imports/{import_id}")).json()
     assert len(result["entries"]) == 5 and all(
         e["state"] == "confirmed" for e in result["entries"]

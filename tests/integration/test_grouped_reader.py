@@ -118,7 +118,10 @@ async def test_request_hints_do_not_fulfill_unconfirmed_siblings(client, admin, 
     )
     assert response.status_code == 200, response.text
     data = response.json()
-    assert data["targets"][0]["state"] == "wanted"
+    # Fork item 4 (990e06e): a library copy under another catalog record of
+    # the same book (same title and authors) satisfies the request; upstream kept it as a
+    # hint, and the book downloaded again (O-grouped-hints, 2026-12-17).
+    assert data["targets"][0]["state"] == "satisfied"
     assert data["existing_copies"][0]["work_id"] == audio_id
     assert data["existing_copies"][0]["meets_requirements"]
     response = await client.post(
@@ -130,6 +133,8 @@ async def test_request_hints_do_not_fulfill_unconfirmed_siblings(client, admin, 
     )
     assert response.status_code == 200, response.text
     assert not response.json()["existing_copies"][0]["meets_requirements"]
+    # A copy that misses the request's requirements still never satisfies it.
+    assert response.json()["targets"][0]["state"] == "wanted"
 
 
 async def test_primary_edition_and_format_freshness(client, admin, database):

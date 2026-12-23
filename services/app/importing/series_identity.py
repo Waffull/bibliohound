@@ -10,6 +10,7 @@ from app.domain import download_memberships
 from app.domain.automatic_eligibility import PACK
 from app.domain.identity import normalized
 from app.domain.pack_coverage import CATALOG_FRESH_FOR, MAX_CATALOG_MEMBERS
+from app.domain.person_names import authors_agree
 from app.domain.series_identity import position_key, series_name, series_note_agrees
 from app.domain.series_projection import full_book
 from app.domain.title_matching import compatible_title
@@ -21,6 +22,8 @@ async def corroborated_titles(db, work, selection, inspection, group, facts, kno
     """Return file assertions proved by one complete, unambiguous book transfer."""
     rule, release = selection.frozen["requirements"], selection.frozen["release"]
     authors = sorted(normalized(name) for name in work.authors)
+    # Spelling variants of the same author ("H.G." / "H. G.", "Wells, H. G.") agree;
+    # one consistent credit across the files is still required.
     if (
         rule.get("version_id")
         or rule["medium"] != group.medium
@@ -28,11 +31,12 @@ async def corroborated_titles(db, work, selection, inspection, group, facts, kno
         or not facts.titles
         or facts.issues
         or not authors
-        or facts.authors != [authors]
+        or len(facts.authors) != 1
+        or not authors_agree(work.authors, facts.authors[0])
         or (
             work.language and any(value != language_key(work.language) for value in facts.languages)
         )
-        or sorted(normalized(name) for name in release.get("authors", [])) != authors
+        or not authors_agree(work.authors, release.get("authors", []))
         or not compatible_title(release.get("title", ""), work.title)
         or work.metadata_fields.get("identity_rejected")
         or selection.frozen.get("collection_review")

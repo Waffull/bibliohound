@@ -5,6 +5,7 @@ import {
   useNavigationType,
   type LinkProps,
 } from "react-router-dom";
+import { requestNames } from "../statusNames";
 
 export function safeReturn(value: unknown, fallback: string) {
   return typeof value === "string" &&
@@ -40,9 +41,9 @@ export function ReturnLink({
   const name = to.startsWith("/requests")
     ? "requests"
     : to.startsWith("/organization/inspections")
-      ? "download review"
+      ? requestNames.review
       : to.startsWith("/review")
-        ? "library review"
+        ? "Library review"
         : to.startsWith("/search")
           ? "search results"
           : to.startsWith("/discover")

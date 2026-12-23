@@ -51,7 +51,7 @@ async def test_request_waits_for_approval_unless_the_account_can_download(client
         assert pending["approval_status"] == "pending"
         assert pending["targets"][0]["state"] == "paused"
         assert pending["targets"][0]["next_action"] == "none"
-        assert pending["targets"][0]["message"] == "Waiting for approval"
+        assert pending["targets"][0]["message"] == "Pending"
         search = await family.post(
             "/api/catalog/works/" + str(catalog["work"]) + "/source-searches",
             json={"request_id": pending["id"], "medium": "audio"},
@@ -87,18 +87,21 @@ async def test_request_waits_for_approval_unless_the_account_can_download(client
         assert approved.status_code == 200, approved.text
         assert approved.json()["request"]["approval_status"] == "approved"
         assert approved.json()["request"]["targets"][0]["next_action"] == "none"
-        assert approved.json()["request"]["can_start_download"] is True
-        ready = (await client.get("/api/requests?download_ready=true")).json()
-        assert ready["total"] == 1
-        assert ready["items"][0]["id"] == pending["id"]
-        assert ready["items"][0]["can_start_download"] is True
+        # D8 option 2 (2026-12-14): the approved request downloads as its owner;
+        # no administrator starts it, and it never says it waits for one.
+        assert approved.json()["request"]["can_start_download"] is False
+        # T19-2: plain waiting text plus the automatic search dates.
+        assert approved.json()["request"]["targets"][0]["message"].startswith(
+            "Approved; it is searched for and downloaded automatically. "
+        )
         assert (await family.get("/api/requests?download_ready=true")).status_code == 403
-        still_blocked = await family.post(
+        # The approval lets the owner's own search run (D8 option 2).
+        own_search = await family.post(
             "/api/catalog/works/" + str(catalog["work"]) + "/source-searches",
             json={"request_id": pending["id"], "medium": "audio"},
             headers={"Idempotency-Key": str(uuid4())},
         )
-        assert still_blocked.status_code == 403
+        assert own_search.status_code == 202, own_search.text
 
         own = await request(client, body(catalog, "audio"), key="admin-downloads")
         assert own["request"]["approval_status"] == "approved"
@@ -206,7 +209,7 @@ async def test_list_requests_wait_in_the_approval_queue(client, admin, catalog):
         detail = await family.get(f"/api/lists/{shelf_id}/requests/{plan.json()['id']}")
         assert detail.status_code == 200, detail.text
         assert "sent it for approval" in detail.json()["message"]
-        assert detail.json()["records"][0]["targets"][0]["message"] == "Waiting for approval"
+        assert detail.json()["records"][0]["targets"][0]["message"] == "Pending"
         queue = (await client.get("/api/requests?pending_only=true")).json()
         assert queue["total"] == 1
         waiting = queue["items"][0]
@@ -306,7 +309,9 @@ async def test_one_medium_cannot_request_both_formats(client, admin, catalog):
         await reader.aclose()
 
 
-async def test_failed_approval_download_keeps_the_request_pending(client, admin, catalog):
+async def test_an_approval_stands_when_the_owners_download_cannot_start_yet(client, admin, catalog):
+    """D8 option 2 (2026-12-14): the approval is the decision; a download that cannot
+    start now (here: no download client set up) is tried again by the hourly re-search."""
     created = await client.post(
         "/api/auth/users",
         json={
@@ -327,12 +332,13 @@ async def test_failed_approval_download_keeps_the_request_pending(client, admin,
         )
         assert failed.status_code == 200, failed.text
         assert failed.json()["download_started"] is False
-        assert failed.json()["download_message"]
-        assert failed.json()["request"]["approval_status"] == "pending"
-        assert failed.json()["request"]["can_decide"] is True
+        assert failed.json()["download_message"].startswith(
+            "Approved; the download will be tried again: "
+        )
+        assert failed.json()["request"]["approval_status"] == "approved"
+        assert failed.json()["request"]["can_decide"] is False
         queue = (await client.get("/api/requests?pending_only=true")).json()
-        assert queue["total"] == 1
-        assert (await client.get("/api/requests?download_ready=true")).json()["total"] == 0
+        assert queue["total"] == 0
     finally:
         await reader.aclose()
 

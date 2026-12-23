@@ -6,6 +6,8 @@ export const requestFilterIds = [
   "declined",
   "withdrawn",
   "review",
+  "waiting",
+  "stuck",
 ] as const;
 
 export type RequestFilter = (typeof requestFilterIds)[number];

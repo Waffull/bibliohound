@@ -29,6 +29,7 @@ from app.db.models import (
 from app.domain.availability import availability_rows
 from app.domain.cache_entries import read_through
 from app.domain.catalog_display import display_map
+from app.domain.cover_cache import no_cover
 from app.domain.image_memory import image_memory, image_response
 from app.domain.primary_editions import asset_narrators, edition_order
 from app.domain.visibility import visible_origin_work
@@ -237,13 +238,14 @@ async def library_cover(db, user, work_id: UUID, medium: str, if_none_match=None
         # Re-evaluate grants, integration generation and selected artwork after I/O.
         user = await db.get(User, user_id, populate_existing=True)
         if not user or not user.active:
-            raise HTTPException(404, "Cover unavailable")
+            return no_cover(max_age=300)
         current = await cover_candidates(db, user, work_id, medium)
         await db.rollback()
         if key not in {candidate[0] for candidate in current}:
-            raise HTTPException(404, "Cover unavailable")
+            return no_cover(max_age=300)
         return cover_response(cached, key, if_none_match, source="fill" if fetched else "database")
-    raise HTTPException(404, "Cover unavailable")
+    # Item 13: a book without library artwork answers 204, never 404 (see cover_cache).
+    return no_cover(max_age=300)
 
 
 def cover_response(cached, key, if_none_match, source="fill"):

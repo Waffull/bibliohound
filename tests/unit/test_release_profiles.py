@@ -32,22 +32,51 @@ WORK = {"title": "Harbor", "authors": ["Writer"]}
         ("[M4B] Andy Weir-Project Hail Mary", [], "corroborated"),
         ("Andy Weir - Project Hail Mary", [], "corroborated"),
         ("Project.Hail.Mary.by.Andy.Weir", [], "corroborated"),
-        ("Andy.Weir.-.Project.Hail.Mary.German.Audiobook", [], "corroborated"),
-        ("Andy Weir - Project Hail Mary German Hoerbuch", [], "corroborated"),
-        ("Andy.Weir.-.Project.Hail.Mary.Hoerbuch.German.MP3", [], "corroborated"),
-        ("Andy.Weir.-.Project.Hail.Mary.Ungekuerzt", [], "corroborated"),
-        ("Andy Weir - Project Hail Mary Ungekürzt", [], "corroborated"),
+        (
+            "Andy.Weir.-.Project.Hail.Mary.German.Audiobook",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
+        (
+            "Andy Weir - Project Hail Mary German Hoerbuch",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
+        (
+            "Andy.Weir.-.Project.Hail.Mary.Hoerbuch.German.MP3",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
+        (
+            "Andy.Weir.-.Project.Hail.Mary.Ungekuerzt",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
+        (
+            "Andy Weir - Project Hail Mary Ungekürzt",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
         ("Andy Weir - Project Hail Mary Unabridged", [], "corroborated"),
-        ("Andy Weir - Project Hail Mary [German]", [], "corroborated"),
+        (
+            "Andy Weir - Project Hail Mary [German]",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
         ("Andy.Weir.-.Project.Hail.Mary.AUDIOBOOK", [], "corroborated"),
         ("Project.Hail.Mary.By.Andy.Weir.Abook.MP3-MG", [], "corroborated"),
-        ("Andy.Weir.-.Project.Hail.Mary.Hoerspiel.Audiobook.German", [], "corroborated"),
+        (
+            "Andy.Weir.-.Project.Hail.Mary.Hoerspiel.Audiobook.German",
+            [],
+            "possible",
+        ),  # T36: a German edition is not evidence
         ("Project Hail Mary - Andy Weir.m4b", [], "corroborated"),
         ("Andy Weir - Project Hail Mary (retail) (m4b)", [], "corroborated"),
         ("Andy Weir - Project Hail Mary ( M4B ) (retail)", [], "corroborated"),
         ("Andy Weir - Project Hail Mary (summary) (m4b)", [], "possible"),
         ("Andy Weir - Project Hail Mary (part 1 of 2) (m4b)", [], "possible"),
-        ("Andy Weir - Project Hail Mary (m4b]", [], "possible"),
+        # T31: a stray bracket is ignored like any other leftover in the name.
+        ("Andy Weir - Project Hail Mary (m4b]", [], "corroborated"),
         ("Andy Weir - Project Hail Mary (retail) (m4b)", ["Other Writer"], "unmatched"),
         ("Project Hail Mary", [], "possible"),
         ("Andy Weir - Project Hail Mary.par2", [], "possible"),
@@ -58,7 +87,7 @@ WORK = {"title": "Harbor", "authors": ["Writer"]}
         ("Andy Weir - Project Hail Mary Summary German Audiobook", [], "possible"),
         ("Andy Weir - Project Hail Mary part 1 of 2 German Audiobook", [], "possible"),
         ("Andy Weir - Project Hail Mary.epub.part01.rar.German", [], "possible"),
-        ("Andy Weir - Project Hail Mary [German)", [], "possible"),
+        ("Andy Weir - Project Hail Mary [German)", [], "possible"),  # T36: German edition
         ("Andy Weir - Project Hail Mary.Abook.MP3-SAMPLE", [], "possible"),
         ("Andy Weir - Project Hail Mary.Abook.MP3-PART01", [], "possible"),
         ("Andy Weir - Project Hail Mary German Audiobook", ["Other Writer"], "unmatched"),
@@ -83,7 +112,14 @@ def test_indexer_exact_author_title_pair_can_replace_missing_structured_fields(
         acquisition_supported=True,
     )
     assessment = assess_release(
-        candidate, {"title": "Project Hail Mary", "authors": ["Andy Weir"]}, ReleasePreferences()
+        candidate,
+        {
+            "title": "Project Hail Mary",
+            "authors": ["Andy Weir"],
+            # T31: the request carries the author's other catalog books.
+            "match_context": {"siblings": ["The Martian", "Artemis"]},
+        },
+        ReleasePreferences(),
     )
     assert assessment.identity == expected
 
@@ -103,10 +139,18 @@ def test_indexer_labels_do_not_remove_the_catalog_title(title):
 @pytest.mark.parametrize(
     "title,book,language",
     [
-        ("Writer - The Good German.Audiobook", "The Good German", None),
-        ("Writer - The Good [German].Audiobook", "The Good German", None),
-        ("Writer - German.Audiobook", "German", None),
-        ("Writer - [German].Audiobook", "German", None),
+        (
+            "Writer - The Good German.Audiobook",
+            "The Good German",
+            "en",
+        ),  # T36: the name is the title
+        (
+            "Writer - The Good [German].Audiobook",
+            "The Good German",
+            "en",
+        ),  # T36: the name is the title
+        ("Writer - German.Audiobook", "German", "en"),  # T36: the name is the title
+        ("Writer - [German].Audiobook", "German", "en"),  # T36: the name is the title
         ("Writer - The Good German.German.Audiobook", "The Good German", "de"),
         ("Writer - The Good German.[English].Audiobook", "The Good German", "en"),
         ("Writer - Harbor German Hoerbuch", "Harbor", "de"),
@@ -136,7 +180,8 @@ def test_language_claims_stop_at_catalog_title_boundary_without_mutating_source(
     before = source.model_dump()
     result = catalog_language_release(source, {"title": book, "authors": ["Writer"]})
     assert result.language == language
-    assert result.details.get("language_basis") == ("release_title" if language else None)
+    basis = {"release_title", "catalog_title_match"} if language else {None}
+    assert result.details.get("language_basis") in basis
     assert source.model_dump() == before
     legacy = source.model_copy(
         update={"language": "de", "details": {"language_basis": "release_title"}}
@@ -149,6 +194,40 @@ def test_language_claims_stop_at_catalog_title_boundary_without_mutating_source(
     assert (
         catalog_language_release(explicit, {"title": book, "authors": ["Writer"]}).language == "fr"
     )
+
+
+@pytest.mark.parametrize(
+    ("title", "language"),
+    [
+        ("Craig Alanson - Expeditionary Force 01 - Columbus Day (Unabridged) [M4B]", "en"),
+        ("Columbus Day by Craig Alanson", "en"),
+        ("Craig Alanson - Columbus Day German", None),  # a foreign marker refuses the name
+        ("Craig Alanson - Columbus Day German English", None),  # two languages: no evidence
+        ("Craig Alanson - Ein Columbus Day Roman", None),
+        ("Somebody Else - Columbus Day", None),  # not the book
+    ],
+)
+def test_a_name_matching_the_catalog_title_is_language_evidence(title, language):
+    """T36: an English name matching the English catalog book,
+    with no foreign-language marker, confirms English."""
+    from app.adapters.prowlarr import ProwlarrRelease
+
+    source = ProwlarrRelease(
+        source_id="language-evidence",
+        acquisition_supported=True,
+        title=title,
+        raw_title=title,
+        medium="audio",
+        protocol="torrent",
+        indexer_name="Fixture",
+        categories=[3030],
+        observed_at=datetime.now(UTC),
+    )
+    work = {"title": "Columbus Day", "authors": ["Craig Alanson"], "language": "en"}
+    result = catalog_language_release(source, work)
+    assert result.language == language
+    if language:
+        assert result.details["language_basis"] == "catalog_title_match"
 
 
 def test_german_radio_play_retains_recording_style_restriction():
@@ -168,7 +247,8 @@ def test_german_radio_play_retains_recording_style_restriction():
     )
     assessment = assess_release(
         candidate,
-        {"title": "Project Hail Mary", "authors": ["Andy Weir"]},
+        # T36: the German catalog record (a German name is not evidence for English).
+        {"title": "Project Hail Mary", "authors": ["Andy Weir"], "language": "de"},
         ReleasePreferences(recording_style="narrated"),
     )
     assert assessment.identity == "corroborated"
@@ -241,14 +321,24 @@ def test_audiobookbay_credit_and_series_position_can_corroborate_identity():
         ).identity
         != "corroborated"
     )
+    # T24-4 (2026-12-19): with no saved series, a series tag after the title is a
+    # label when the title and author match (was: not corroborated).
     assert (
         assess_release(
             posting("Lantern (The North Sea Trilogy) - Writer"),
             {"title": "Lantern", "authors": ["Writer"]},
             preferences,
         ).identity
-        != "corroborated"
+        == "corroborated"
     )
+    # A range or a study guide is never a label.
+    for name in ("Lantern (North Sea Books 1-3) - Writer", "Lantern (A Study Guide) - Writer"):
+        assert (
+            assess_release(
+                posting(name), {"title": "Lantern", "authors": ["Writer"]}, preferences
+            ).identity
+            != "corroborated"
+        )
 
 
 def test_saved_search_without_series_still_matches_a_book_that_has_none():
@@ -453,8 +543,12 @@ def test_a_dramatized_release_is_an_edition_but_a_part_is_not_the_whole_book():
 
 
 def test_a_matching_isbn_or_asin_corroborates_a_release_named_differently():
-    renamed = candidate(title="Harbor: A Novel of the Coast", isbn="ASIN: B0ABCDEFGH")
-    assert assess_release(renamed, WORK, ReleasePreferences()).identity == "possible"
+    # T24 (2026-12-19): "Harbor: A Novel of the Coast" now corroborates on its own (a
+    # descriptive subtitle after the complete title); a different name still needs the ISBN.
+    subtitled = candidate(title="Harbor: A Novel of the Coast")
+    assert assess_release(subtitled, WORK, ReleasePreferences()).identity == "corroborated"
+    renamed = candidate(title="Lights of the Coast", isbn="ASIN: B0ABCDEFGH")
+    assert assess_release(renamed, WORK, ReleasePreferences()).identity != "corroborated"
     work = {**WORK, "identifiers": ["B0ABCDEFGH"]}
     assessment = assess_release(renamed, work, ReleasePreferences())
     assert assessment.identity == "corroborated"
@@ -525,6 +619,7 @@ def test_popularity_does_not_change_legacy_snapshots_or_deterministic_ties():
     assert ranking_key(first, assess_release(first, WORK, legacy), legacy) == (
         False,
         0,
+        0,  # T37: no series evidence in the name
         (0,),
         (0,),
         (False, -3),
@@ -656,3 +751,31 @@ def test_indexer_missing_subtitle_requires_exact_author_title_pair(title, expect
         ).identity
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    "title,authors,expected",
+    [
+        # 0.9.3 variant rule: structured authors and titles in any written form.
+        ("The Island of Dr. Moreau", ["Wells, H.G."], "corroborated"),
+        ("Island of Doctor Moreau, The", ["HG Wells"], "corroborated"),
+        ("The Island of Dr. Moreau", ["Stephen Baxter"], "unmatched"),
+    ],
+)
+def test_structured_release_identity_accepts_written_forms(title, authors, expected):
+    from app.adapters.prowlarr import ProwlarrRelease
+
+    candidate = ProwlarrRelease(
+        source_id="fixture",
+        title=title,
+        raw_title=title,
+        authors=authors,
+        medium="ebook",
+        protocol="nzb",
+        indexer_name="Fixture",
+        categories=[7020],
+        observed_at=datetime.now(UTC),
+        acquisition_supported=True,
+    )
+    work = {"title": "The Island of Doctor Moreau", "authors": ["H. G. Wells"]}
+    assert assess_release(candidate, work, ReleasePreferences()).identity == expected

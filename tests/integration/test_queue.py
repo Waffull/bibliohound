@@ -4,6 +4,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select, text
 
+from app.config import get_settings
 from app.db.models import AuditEvent, Operation
 from app.jobs.queue import enqueue, get_queue
 
@@ -62,4 +63,55 @@ async def test_real_worker_executes_and_redelivery_is_idempotent(client, admin, 
 
 
 async def test_readiness_checks_migrated_database(client):
+    assert (await client.get("/api/health/ready")).json() == {"status": "ready"}
+
+
+async def test_readiness_reports_a_worker_pool_that_stopped_processing(
+    client, admin, database, monkeypatch
+):
+    # #115: a pool that stopped leaves its due jobs waiting while the container looked healthy.
+    response = await client.post("/api/system/probe", headers={"Idempotency-Key": "stalled-pool"})
+    assert response.status_code == 202, response.text
+    async with database() as db, db.begin():
+        await db.execute(
+            text(
+                "UPDATE book_queue.procrastinate_events SET at = now() - interval '11 minutes' "
+                "WHERE type = 'deferred'"
+            )
+        )
+    stalled = await client.get("/api/health/ready")
+    assert stalled.status_code == 503
+    assert stalled.json() == {
+        "status": "unavailable",
+        "action": "Background worker pool control is not processing jobs; restart BiblioHound",
+    }
+
+    # A job running on a live worker in the same pool means the pool is busy, not stopped.
+    async with database() as db, db.begin():
+        worker_id = await db.scalar(
+            text("INSERT INTO book_queue.procrastinate_workers DEFAULT VALUES RETURNING id")
+        )
+        await db.execute(
+            text(
+                "INSERT INTO book_queue.procrastinate_jobs "
+                "(queue_name, task_name, status, worker_id, args) "
+                "VALUES ('notifications', 'notifications.dispatch', 'doing', :worker, '{}')"
+            ),
+            {"worker": worker_id},
+        )
+    assert (await client.get("/api/health/ready")).json() == {"status": "ready"}
+
+    # A worker that stopped sending heartbeats is dead, even if its job still says "doing"
+    # (a pool that is shutting down stops heartbeats before it waits for its jobs).
+    async with database() as db, db.begin():
+        await db.execute(
+            text(
+                "UPDATE book_queue.procrastinate_workers "
+                "SET last_heartbeat = now() - interval '2 minutes' WHERE id = :worker"
+            ),
+            {"worker": worker_id},
+        )
+    assert (await client.get("/api/health/ready")).status_code == 503
+    # Recovery mode runs no normal workers by design, so waiting jobs are expected there.
+    monkeypatch.setattr(get_settings(), "recovery_mode", True)
     assert (await client.get("/api/health/ready")).json() == {"status": "ready"}

@@ -42,24 +42,10 @@ async def search(query, identifiers):
         raise parse_failure() from error
 
 
-HC_TITLE = """query LibraryTitleMatch($title: String!) {
- books(where: {title: {_ilike: $title}}, limit: 21, order_by: {id: asc}) {
- id canonical_id title release_year cached_image cached_contributors
- }
-}"""
+def title_prefix_page(page, title):
+    """The search page's books whose title starts with ``title`` (case and accents aside)."""
+    from app.domain import book_match as bm
 
-
-async def title_search(query, title):
-    pattern = title.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    try:
-        rows = (await query(HC_TITLE, {"title": pattern}))["books"]
-        if not isinstance(rows, list) or len(rows) > 21:
-            raise parse_failure()
-        return SearchPage(
-            provider="hardcover",
-            items=[book(row) for row in rows[:20]],
-            page=1,
-            has_more=len(rows) > 20,
-        )
-    except (ValueError, TypeError, KeyError, AttributeError, ValidationError) as error:
-        raise parse_failure() from error
+    want = bm.tokens(title)
+    items = [item for item in page.items if bm.tokens(item.title)[: len(want)] == want]
+    return SearchPage(provider="hardcover", items=items[:20], page=1, has_more=len(items) > 20)

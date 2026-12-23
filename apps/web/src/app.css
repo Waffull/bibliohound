@@ -14,8 +14,6 @@
 @import "./workflows.css" layer(controls);
 
 .brand img {
-  border-radius: 8px;
-  background: #cf6b42;
   object-fit: contain;
   flex-shrink: 0;
 }

@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Dewarr",
-    "version": "0.3.0"
+    "title": "BiblioHound",
+    "version": "1.0.0"
   },
   "paths": {
     "/api/application/release": {
@@ -10349,6 +10349,48 @@
         }
       }
     },
+    "/api/library/review/dismiss": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Dismiss",
+        "description": "T43: \"No catalog match\" for one, several or all selected\nLibrary review items. Matching one later (Find the book) still works.",
+        "operationId": "dismiss_api_library_review_dismiss_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DismissResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/library/works/{work_id}/part-sets": {
       "get": {
         "tags": [
@@ -12106,7 +12148,10 @@
                     "library",
                     "declined",
                     "withdrawn",
-                    "review"
+                    "review",
+                    "waiting",
+                    "stuck",
+                    "attention"
                   ],
                   "type": "string"
                 },
@@ -12196,6 +12241,7 @@
           "requests"
         ],
         "summary": "Request Counts",
+        "description": "Each number is the total of the list its tab opens (T43).",
         "operationId": "request_counts_api_requests_counts_get",
         "responses": {
           "200": {
@@ -12204,6 +12250,70 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RequestCounts"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/requests/attention": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Request Attention",
+        "description": "Admin bar: the Needs attention list's own cards, by kind. ``total`` stays held\ndownloads + review (T25-6: waiting requests do not raise the bar); the Needs attention\ntab shows the whole list's count from /counts.",
+        "operationId": "request_attention_api_requests_attention_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttentionCounts"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/requests/bulk": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Bulk",
+        "description": "T43: one action on one, several or all selected requests.\nEach request goes through its single-item path; a refusal never stops the others.",
+        "operationId": "bulk_api_requests_bulk_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -12237,6 +12347,157 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RequestView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/requests/{intent_id}/search": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Search Now",
+        "description": "T22 (2026-12-18): search a waiting request now, as its owner; owner or\nadministrator. The automatic schedule restarts from this search.",
+        "operationId": "search_now_api_requests__intent_id__search_post",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Intent Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchNowView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/requests/{intent_id}/releases/{slot}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Found Releases",
+        "description": "T23-2: releases the owner's last search found, each with why it was not chosen.",
+        "operationId": "found_releases_api_requests__intent_id__releases__slot__get",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Intent Id"
+            }
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slot"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundReleasesView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/requests/{intent_id}/releases": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Choose Release",
+        "description": "T23-2: an administrator downloads one found release for the request, as its owner,\nthrough the normal selection run and import checks (D8: members never pick).",
+        "operationId": "choose_release_api_requests__intent_id__releases_post",
+        "parameters": [
+          {
+            "name": "intent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Intent Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChooseReleaseInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChooseReleaseView"
                 }
               }
             }
@@ -12640,6 +12901,50 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AttemptView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/acquisition/downloads/{attempt_id}/retry-import": {
+      "post": {
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Retry Import",
+        "description": "T41: retry a held import from the request page.",
+        "operationId": "retry_import_api_acquisition_downloads__attempt_id__retry_import_post",
+        "parameters": [
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Attempt Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryImportView"
                 }
               }
             }
@@ -19946,6 +20251,42 @@
         ],
         "title": "AttemptView"
       },
+      "AttentionCounts": {
+        "properties": {
+          "held_downloads": {
+            "type": "integer",
+            "title": "Held Downloads",
+            "default": 0
+          },
+          "review": {
+            "type": "integer",
+            "title": "Review",
+            "default": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting",
+            "default": 0
+          },
+          "paused": {
+            "type": "integer",
+            "title": "Paused",
+            "default": 0
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "AttentionCounts"
+      },
       "AuthView": {
         "properties": {
           "user": {
@@ -21308,6 +21649,88 @@
         ],
         "title": "BootstrapInput"
       },
+      "BulkInput": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "retry",
+              "approve",
+              "choose-next",
+              "reject-release",
+              "remove"
+            ],
+            "title": "Action"
+          },
+          "request_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Request Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action",
+          "request_ids"
+        ],
+        "title": "BulkInput"
+      },
+      "BulkItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "ok",
+          "message"
+        ],
+        "title": "BulkItem"
+      },
+      "BulkResult": {
+        "properties": {
+          "done": {
+            "type": "integer",
+            "title": "Done"
+          },
+          "refused": {
+            "type": "integer",
+            "title": "Refused"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BulkItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "done",
+          "refused",
+          "items"
+        ],
+        "title": "BulkResult"
+      },
       "CandidateDecision": {
         "properties": {
           "result_id": {
@@ -21691,6 +22114,49 @@
           "items"
         ],
         "title": "ChoicePage"
+      },
+      "ChooseReleaseInput": {
+        "properties": {
+          "slot": {
+            "type": "string",
+            "pattern": "^(ebook|audio|either)$",
+            "title": "Slot"
+          },
+          "result_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Result Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "slot",
+          "result_id"
+        ],
+        "title": "ChooseReleaseInput"
+      },
+      "ChooseReleaseView": {
+        "properties": {
+          "request": {
+            "$ref": "#/components/schemas/RequestView"
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Operation Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "request",
+          "operation_id",
+          "message"
+        ],
+        "title": "ChooseReleaseView"
       },
       "ClaimInput": {
         "properties": {
@@ -24831,6 +25297,75 @@
         ],
         "title": "DiscoveryView"
       },
+      "DismissInput": {
+        "properties": {
+          "asset_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Asset Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "asset_ids"
+        ],
+        "title": "DismissInput"
+      },
+      "DismissItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "ok",
+          "message"
+        ],
+        "title": "DismissItem"
+      },
+      "DismissResult": {
+        "properties": {
+          "done": {
+            "type": "integer",
+            "title": "Done"
+          },
+          "refused": {
+            "type": "integer",
+            "title": "Refused"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DismissItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "done",
+          "refused",
+          "items"
+        ],
+        "title": "DismissResult"
+      },
       "DownloadBrowseEntry": {
         "properties": {
           "name": {
@@ -26495,6 +27030,41 @@
         ],
         "title": "FolderOption"
       },
+      "FolderReadiness": {
+        "properties": {
+          "destination_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Destination Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "destination_id",
+          "name",
+          "ready"
+        ],
+        "title": "FolderReadiness"
+      },
       "FollowBook": {
         "properties": {
           "work_id": {
@@ -27132,6 +27702,82 @@
           "limit"
         ],
         "title": "FollowedListShelf"
+      },
+      "FoundRelease": {
+        "properties": {
+          "result_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Result Id"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "can_choose": {
+            "type": "boolean",
+            "title": "Can Choose"
+          }
+        },
+        "type": "object",
+        "required": [
+          "result_id",
+          "source",
+          "title",
+          "reasons",
+          "can_choose"
+        ],
+        "title": "FoundRelease"
+      },
+      "FoundReleasesView": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "expired",
+              "running",
+              "none"
+            ],
+            "title": "State"
+          },
+          "searched_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Searched At"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FoundRelease"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "items"
+        ],
+        "title": "FoundReleasesView"
       },
       "FreezeInput": {
         "properties": {
@@ -27861,6 +28507,42 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HoldView": {
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "search",
+              "download",
+              "processing",
+              "import",
+              "library"
+            ],
+            "title": "Stage"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "fix": {
+            "type": "string",
+            "title": "Fix"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stage",
+          "code",
+          "reason",
+          "fix"
+        ],
+        "title": "HoldView",
+        "description": "Where an import stopped, why, and what fixes it (0.9.3 structured hold reason)."
       },
       "IdentifierEvidence": {
         "properties": {
@@ -30935,7 +31617,7 @@
           "matcher_version": {
             "type": "integer",
             "title": "Matcher Version",
-            "default": 8
+            "default": 9
           }
         },
         "additionalProperties": false,
@@ -34693,6 +35375,70 @@
         ],
         "title": "ProfileSnapshot"
       },
+      "ProtocolReadiness": {
+        "properties": {
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "torrent",
+              "nzb"
+            ],
+            "title": "Protocol"
+          },
+          "client_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Id"
+          },
+          "client_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Name"
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/FolderReadiness"
+            },
+            "type": "array",
+            "title": "Folders"
+          }
+        },
+        "type": "object",
+        "required": [
+          "protocol",
+          "ready"
+        ],
+        "title": "ProtocolReadiness",
+        "description": "Item 10: whether releases of one type can download now, or the failed check."
+      },
       "ProwlarrConnectionInput": {
         "properties": {
           "base_url": {
@@ -35462,6 +36208,17 @@
               }
             ],
             "title": "Request Id"
+          },
+          "request_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Status"
           },
           "source_checks": {
             "items": {
@@ -36760,6 +37517,11 @@
           "source_origin": {
             "type": "string",
             "title": "Source Origin"
+          },
+          "series_evidence": {
+            "type": "integer",
+            "title": "Series Evidence",
+            "default": 0
           }
         },
         "type": "object",
@@ -37565,15 +38327,55 @@
             "title": "Downloading",
             "default": 0
           },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting",
+            "default": 0
+          },
+          "stuck": {
+            "type": "integer",
+            "title": "Stuck",
+            "default": 0
+          },
           "review": {
             "type": "integer",
             "title": "Review",
+            "default": 0
+          },
+          "attention": {
+            "type": "integer",
+            "title": "Attention",
+            "default": 0
+          },
+          "library": {
+            "type": "integer",
+            "title": "Library",
+            "default": 0
+          },
+          "declined": {
+            "type": "integer",
+            "title": "Declined",
+            "default": 0
+          },
+          "withdrawn": {
+            "type": "integer",
+            "title": "Withdrawn",
+            "default": 0
+          },
+          "all": {
+            "type": "integer",
+            "title": "All",
             "default": 0
           },
           "active": {
             "type": "integer",
             "title": "Active",
             "default": 0
+          },
+          "sidebar_status": {
+            "type": "string",
+            "title": "Sidebar Status",
+            "default": "downloading"
           }
         },
         "type": "object",
@@ -37978,6 +38780,14 @@
             "title": "Owner Name",
             "default": ""
           },
+          "also_waiting": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Also Waiting",
+            "default": []
+          },
           "can_open_book": {
             "type": "boolean",
             "title": "Can Open Book",
@@ -37996,6 +38806,11 @@
           "can_withdraw": {
             "type": "boolean",
             "title": "Can Withdraw",
+            "default": false
+          },
+          "can_search_now": {
+            "type": "boolean",
+            "title": "Can Search Now",
             "default": false
           },
           "approval_status": {
@@ -38076,6 +38891,24 @@
           "description"
         ],
         "title": "RequestView"
+      },
+      "RetryImportView": {
+        "properties": {
+          "retried": {
+            "type": "integer",
+            "title": "Retried"
+          },
+          "not_retried": {
+            "type": "integer",
+            "title": "Not Retried"
+          }
+        },
+        "type": "object",
+        "required": [
+          "retried",
+          "not_retried"
+        ],
+        "title": "RetryImportView"
       },
       "ReviewInput": {
         "properties": {
@@ -38839,6 +39672,29 @@
         "type": "object",
         "title": "SearchInput"
       },
+      "SearchNowView": {
+        "properties": {
+          "request": {
+            "$ref": "#/components/schemas/RequestView"
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Operation Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "request",
+          "operation_id",
+          "message"
+        ],
+        "title": "SearchNowView"
+      },
       "SearchQueryEvidence": {
         "properties": {
           "kind": {
@@ -39158,6 +40014,13 @@
             },
             "type": "array",
             "title": "Destinations"
+          },
+          "protocols": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolReadiness"
+            },
+            "type": "array",
+            "title": "Protocols"
           }
         },
         "type": "object",
@@ -41843,6 +42706,17 @@
             "type": "string",
             "title": "Message"
           },
+          "details": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details"
+          },
           "source_artifact_id": {
             "anyOf": [
               {
@@ -41933,6 +42807,22 @@
             ],
             "title": "Selection Status"
           },
+          "can_choose_release": {
+            "type": "boolean",
+            "title": "Can Choose Release",
+            "default": false
+          },
+          "review_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Path"
+          },
           "attempt_state": {
             "anyOf": [
               {
@@ -41969,6 +42859,11 @@
           "can_recheck": {
             "type": "boolean",
             "title": "Can Recheck",
+            "default": false
+          },
+          "can_retry_import": {
+            "type": "boolean",
+            "title": "Can Retry Import",
             "default": false
           },
           "needs_review": {
@@ -42052,6 +42947,16 @@
             ],
             "title": "Repair Message"
           },
+          "hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "can_repair": {
             "type": "boolean",
             "title": "Can Repair",
@@ -42070,6 +42975,11 @@
             },
             "type": "array",
             "title": "Transfer Notes"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": "wanted"
           }
         },
         "type": "object",

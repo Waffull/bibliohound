@@ -7,58 +7,35 @@ export const liveDownloadStates = new Set([
   "held",
 ]);
 
-type StatusRequest = {
-  approval_status: string;
-  reasons: { active: boolean }[];
+/** Statuses of a download that is moving by itself; the chip shows a spinner. */
+export const movingStatuses = new Set([
+  "downloading",
+  "importing",
+  "preparing",
+  "searching",
+  "request-queued",
+]);
+
+/** Statuses an administrator has to look at; the chip shows a warning sign. */
+export const alertStatuses = new Set(["review", "stuck", "not-started"]);
+
+const chipStates: Record<string, string> = {
+  review: "paused",
+  stuck: "paused",
+  queued: "paused",
+  pending: "paused",
+  "check-inventory": "paused",
+  "not-started": "failed",
+  preparing: "downloading",
+  searching: "downloading",
+  waiting: "downloading",
+  "request-queued": "downloading",
+  downloading: "downloading",
+  importing: "downloading",
+  library: "satisfied",
+  declined: "cancelled",
+  withdrawn: "cancelled",
 };
 
-type StatusTarget = {
-  state: string;
-  message?: string | null;
-  attempt_state?: string | null;
-  selection_status?: string | null;
-  next_action?: string | null;
-  needs_review?: boolean;
-  import_state?: string | null;
-};
-
-export function statusLabel(request: StatusRequest, target: StatusTarget) {
-  if (!request.reasons.some((reason) => reason.active)) return "Withdrawn";
-  if (
-    request.approval_status === "declined" ||
-    target.message === "Request declined"
-  )
-    return "Declined";
-  if (
-    request.approval_status === "pending" ||
-    target.message === "Waiting for approval"
-  )
-    return "Pending";
-  if (target.state === "satisfied") return "In library";
-  if (target.needs_review || target.import_state === "held")
-    return "Needs review";
-  if (["uncertain", "held"].includes(target.attempt_state || ""))
-    return "Download needs attention";
-  if (["queued", "preflight"].includes(target.attempt_state || ""))
-    return "Queued";
-  if (target.attempt_state && liveDownloadStates.has(target.attempt_state))
-    return "Downloading";
-  if (target.state === "awaiting-inventory") return "Check inventory";
-  if (target.state === "paused") return "Paused";
-  if (target.attempt_state === "complete") return "Importing";
-  if (
-    target.next_action === "downloads" &&
-    target.attempt_state !== "cancelled"
-  )
-    return "Downloading";
-  if (target.selection_status === "searching") return "Searching sources";
-  if (target.selection_status === "waiting") return "Waiting for source";
-  if (target.selection_status === "scheduled") return "Request queued";
-  if (target.selection_status === "held") return "Source needs review";
-  if (target.selection_status === "failed") return "Download not started";
-  if (["queued", "running"].includes(target.selection_status || ""))
-    return "Preparing download";
-  if (target.state === "wanted") return "Wanted";
-  if (target.state === "cancelled") return "Withdrawn";
-  return target.state;
-}
+/** The look of a status chip. The name and icon carry the meaning, not this. */
+export const chipState = (status: string) => chipStates[status] ?? "wanted";

@@ -153,7 +153,7 @@ for (const role of ["admin", "member", "viewer"]) {
       .getByRole("link", { name: "Downloading", exact: true })
       .click();
     await expect(
-      page.getByText("No downloads yet.", { exact: true }),
+      page.getByText("No requests in Downloading.", { exact: true }),
     ).toBeVisible();
     await expect(
       requestFilters.getByRole("link", {
@@ -209,7 +209,7 @@ for (const role of ["admin", "member", "viewer"]) {
     ).toBe(true);
     await page.goto("/requests#downloads");
     await expect(
-      page.getByText("No downloads yet.", { exact: true }),
+      page.getByText("No requests in Downloading.", { exact: true }),
     ).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("requests-mobile.png") });
     expect(
@@ -240,6 +240,7 @@ for (const role of ["admin", "member", "viewer"]) {
                     message: "Downloading selected release",
                     progress: 0.25,
                     attempt_state: "downloading",
+                    status: "downloading",
                     attempt_id: "attempt",
                     next_action: "downloads",
                   },

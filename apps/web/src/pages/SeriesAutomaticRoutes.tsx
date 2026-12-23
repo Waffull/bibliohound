@@ -8,7 +8,7 @@ import {
   chooseRoute,
   primaryDownloaderPreference,
   destinationPreference,
-  downloaderLabel,
+  ClientSummary,
 } from "./RouteFields";
 
 export function useSeriesRoutes(
@@ -16,7 +16,8 @@ export function useSeriesRoutes(
   requested: string | null | undefined,
   choice: Choice,
 ) {
-  const [downloaderId, setDownloaderId] = useState("");
+  // Item 10 (10-3): the client follows each release's type (Settings); never chosen here.
+  const downloaderId = "";
   const [destinations, setDestinations] = useState<Record<string, string>>({});
   const options = useQuery({
     queryKey: ["selection-options"],
@@ -105,7 +106,7 @@ export function useSeriesRoutes(
     downloader,
     available,
     destination,
-    setDownloaderId,
+    preferences,
     setDestinations,
   };
 }
@@ -123,7 +124,7 @@ export default function SeriesAutomaticRoutes({
     downloader,
     available,
     destination,
-    setDownloaderId,
+    preferences,
     setDestinations,
   } = selection;
   const [expanded, setExpanded] = useState(false);
@@ -145,20 +146,13 @@ export default function SeriesAutomaticRoutes({
         {!media.length && (
           <p>Choose the requested media above or save a media default.</p>
         )}
-        <label>
-          Downloader
-          <select
-            value={downloader?.id || ""}
-            onChange={(event) => setDownloaderId(event.target.value)}
-          >
-            <option value="">Choose a tested downloader</option>
-            {downloaders.map((item) => (
-              <option key={item.id} value={item.id}>
-                {downloaderLabel(item)}
-              </option>
-            ))}
-          </select>
-        </label>
+        <ClientSummary preferences={preferences} downloaders={downloaders} />
+        {!downloader && (
+          <p>
+            No download client is ready. An administrator sets them up in
+            Settings.
+          </p>
+        )}
         {media.map((medium) => (
           <label key={medium}>
             {medium === "audio" ? "Audiobook" : "Ebook"} destination

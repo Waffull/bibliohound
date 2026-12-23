@@ -23,6 +23,7 @@ from app.db.models import (
     Work,
 )
 from app.db.session import session_factory
+from app.domain.duplicate_books import existing_record
 from app.domain.operations import transaction_lock
 from app.domain.release_profiles import normalized
 from app.domain.visibility import visible_origin_work, visible_work
@@ -305,6 +306,8 @@ async def catalog_match(db, owner, record, *, previous=True, create=True, provid
             return next(iter(matches.values()))
     if not create:
         return None
+    if existing := await existing_record(db, owner, record["title"], record["authors"]):
+        return existing
     work = Work(
         title=record["title"],
         authors=record["authors"],

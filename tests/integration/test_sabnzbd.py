@@ -278,7 +278,8 @@ async def test_usenet_grab_is_sent_to_sabnzbd_once(
     await downloads.run(UUID(saved["id"]))
     assert grab.calls.count("submit") == 1
     async with database() as db:
-        assert (await db.get(DownloadAttempt, UUID(saved["id"]))).state == "uncertain"
+        # Not visible yet, within the startup window: no state change, no notification.
+        assert (await db.get(DownloadAttempt, UUID(saved["id"]))).state == "submitting"
     grab.visible = True
     grab.complete = True
     await downloads.run(UUID(saved["id"]))

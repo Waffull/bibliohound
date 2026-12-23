@@ -54,8 +54,8 @@ def indexer_discovery_message(eligible):
     elif not torrents:
         message += (
             " No torrent indexers are eligible. Enable a searchable torrent indexer "
-            "with book or audiobook categories in Prowlarr and check Dewarr's source exclusions. "
-            "Adding qBittorrent does not add torrent sources."
+            "with book or audiobook categories in Prowlarr and check BiblioHound's source "
+            "exclusions. Adding qBittorrent does not add torrent sources."
         )
     if not selected:
         message += " No eligible book or audiobook indexers were found."
@@ -167,6 +167,10 @@ async def start(db, user, work_id, body, key, *, pack_origin=None, only_sources=
         raise HTTPException(422, "Enter a source-search query")
     identifiers = await source_queries.edition_identifiers(db, work, body.medium)
     query_plan = await source_queries.plan(db, user, work, query, profile.preferences.search_series)
+    from app.domain.book_identity import match_context
+
+    # T35: the matcher's catalog facts, so each search pass can tell when it found the book.
+    context = await match_context(db, work.id)
     if pack_origin:
         # Accepted children inspect the already selected artifact. A tracker
         # outage or disappearance of its listing must not force another search
@@ -262,6 +266,7 @@ async def start(db, user, work_id, body, key, *, pack_origin=None, only_sources=
             "query": query,
             "identifiers": identifiers,
             "query_plan": query_plan,
+            "match_context": context,
             "medium": body.medium,
             "offset": body.offset,
             "profile": profile.model_dump(mode="json"),
@@ -466,42 +471,96 @@ async def fail_worker(identifier, source, token, message):
         refresh_status(operation, payload)
 
 
-async def search_with_fallback(identifier, source, token, unit, state, payload, fetch, empty):
-    """Checkpoint bounded query relaxation, including across rate-limit retries.
+MAX_PASS_PAGES = 2  # first page plus one more of one pass before moving on (T35)
+MAX_FETCHES = 6  # requests per source per search, so trackers' rate limits are respected
 
-    Further pages choose the query using page one before fetching their offset;
-    an exhausted later page must not switch to a broader, unrelated result set.
+
+def _viable(payload, items) -> bool:
+    """Off-ramp 2 (T35): a result the matcher accepts as this book, clearly."""
+    from app.domain.book_identity import release_verdict
+
+    work = {**payload["work"], "match_context": payload.get("match_context")}
+    for item in items or []:
+        try:
+            if release_verdict(item, work).accepted:
+                return True
+        except Exception:  # an odd listing never stops the search
+            continue
+    return False
+
+
+async def search_with_fallback(
+    identifier, source, token, unit, state, payload, fetch, empty, items=None, more=None
+):
+    """T35: a methodical search with off-ramps, checkpointed across rate-limit retries.
+
+    The passes (``source_queries.book_queries``) go from the main title + last name to
+    narrower terms, then other edition titles, then the title alone. Off-ramp 2: as soon as
+    a pass returns a result the matcher accepts, stop (no further passes or pages).
+    Off-ramp 1: when a pass leaves nothing viable (no results, or none the matcher accepts
+    within a few pages), start the next pass with different terms instead of going deeper.
+    When no pass finds the book, the first non-empty results are kept so selection can say
+    why each release was refused. Later pages reuse the pass chosen for page one.
     """
-    queries = (
-        source_queries.book_queries(payload["work"], payload["query"])
-        if state.get("query_key", "book") == "book"
-        else [state["query"]]
+    items = items or (lambda result: result)
+    passes = (
+        source_queries.book_passes(payload["work"], payload["query"], payload.get("match_context"))
+        if state.get("query_key", "book") == "book" and "query_plan" in payload
+        else [("custom", state.get("query") or payload["query"])]  # a legacy search: one query
     )
+    queries = [value for _, value in passes]
     offset = payload["offset"]
-    for index in range(state.get("query_index", 0), len(queries)):
-        query = queries[index]
-        if not await update_unit(
-            identifier,
-            source,
-            token,
-            unit,
-            {
-                "state": "running",
-                "query": query,
-                "query_index": index,
-                "message": "Searching" if index == 0 else f"Trying broader search: {query}",
-            },
-        ):
+    if offset and state.get("query_selected"):  # a later page of the chosen pass
+        return await fetch(queries[min(state.get("query_index", 0), len(queries) - 1)], offset)
+
+    async def mark(**values):
+        if not await update_unit(identifier, source, token, unit, values):
             raise HTTPException(409, "Search is no longer current")
-        probe = offset and len(queries) > 1 and not state.get("query_selected")
-        result = await fetch(query, 0 if probe else offset)
-        if state.get("query_selected") or not empty(result[0]) or index == len(queries) - 1:
-            if probe and not empty(result[0]):
-                if not await update_unit(identifier, source, token, unit, {"query_selected": True}):
-                    raise HTTPException(409, "Search is no longer current")
-                result = await fetch(query, offset)
-            return result
-    raise HTTPException(409, "Invalid search checkpoint")
+
+    async def choose():
+        """The pass for this search, by the off-ramps: (index, page-one result)."""
+        fallback, fetches, result, nothing = None, 0, None, False
+        last = state.get("query_index", 0)
+        for index in range(state.get("query_index", 0), len(queries)):
+            if fetches >= MAX_FETCHES:
+                break
+            if nothing and passes[index][0] == "narrow":
+                continue  # the wider pass found nothing at all: narrowing cannot find more
+            query, last = queries[index], index
+            await mark(
+                state="running",
+                query=query,
+                query_index=index,
+                message="Searching" if index == 0 else f"Searching again with: {query}",
+            )
+            page_offset = 0
+            for _page in range(MAX_PASS_PAGES if more else 1):
+                if fetches >= MAX_FETCHES:
+                    break
+                fetches += 1
+                try:
+                    result = await fetch(query, page_offset)
+                except Exception:
+                    if fallback:  # keep what an earlier pass found; an error ends the passes
+                        return fallback
+                    raise
+                if empty(result[0]):
+                    nothing = nothing or page_offset == 0
+                    break
+                fallback = fallback or (index, result)
+                if len(queries) == 1 or _viable(payload, items(result[0])):
+                    return index, result  # off-ramp 2: found
+                if not (more and more(result[0])):
+                    break
+                page_offset += 50
+            # off-ramp 1: nothing viable on this pass; the next pass changes the terms
+        return fallback or (last, result)
+
+    index, result = await choose()
+    await mark(query=queries[index], query_index=index, query_selected=True)
+    if offset:  # a later page: the pass page one would use
+        return await fetch(queries[index], offset)
+    return result
 
 
 async def run(identifier, source):
@@ -676,6 +735,8 @@ async def run(identifier, source):
                         payload,
                         fetch_native,
                         lambda page: not page.items and not page.has_more,
+                        items=lambda page: page.items,
+                        more=lambda page: page.has_more,
                     )
                     if not await update_unit(
                         identifier,
@@ -785,6 +846,10 @@ async def run(identifier, source):
                         payload,
                         fetch_indexer,
                         lambda batch: not batch.hits and not batch.returned_count,
+                        items=lambda batch: [hit.release for hit in batch.hits],
+                        more=lambda batch, paging=state["paging"]: (
+                            batch.returned_count >= 50 and paging
+                        ),
                     )
                     await update_unit(
                         identifier,

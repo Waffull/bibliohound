@@ -43,7 +43,7 @@ class PartSet(BaseModel):
     present: list[int]
     library_id: UUID | None = None
     version_id: UUID | None = None
-    # Whether Dewarr combines these parts into one book, and why not when it can't.
+    # Whether BiblioHound combines these parts into one book, and why not when it can't.
     combine_state: str | None = None
     combine_reason: str | None = None
     can_combine: bool = False
@@ -308,3 +308,41 @@ async def summary(admin: Admin, db: Database):
         **counts,
         reasons=[ReasonCount(reason=reason, count=count) for reason, count in reasons],
     )
+
+
+class DismissInput(BaseModel):
+    asset_ids: list[UUID] = Field(min_length=1, max_length=500)
+
+
+class DismissItem(BaseModel):
+    id: UUID
+    ok: bool
+    message: str
+
+
+class DismissResult(BaseModel):
+    done: int
+    refused: int
+    items: list[DismissItem]
+
+
+@router.post("/dismiss", response_model=DismissResult)
+async def dismiss(body: DismissInput, admin: Admin, db: Database):
+    """T43: "No catalog match" for one, several or all selected
+    Library review items. Matching one later (Find the book) still works."""
+    from fastapi import HTTPException
+
+    from app.domain.corrections import correct_asset
+
+    items = []
+    for asset_id in dict.fromkeys(body.asset_ids):
+        try:
+            async with db.begin_nested():
+                await correct_asset(db, admin.id, asset_id, None, dismiss=True)
+            items.append(DismissItem(id=asset_id, ok=True, message="No catalog match"))
+        except HTTPException as error:
+            detail = error.detail if isinstance(error.detail, str) else "Refused"
+            items.append(DismissItem(id=asset_id, ok=False, message=detail))
+    await db.commit()
+    done = sum(item.ok for item in items)
+    return DismissResult(done=done, refused=len(items) - done, items=items)

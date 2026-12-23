@@ -268,9 +268,15 @@ async def retry_entry(run_id: UUID, entry_id: UUID, admin: Admin, db: Database):
     entry.configuration = {**entry.configuration, "destination": current}
     entry.state = "awaiting-library" if entry.published_at else "queued"
     entry.message = "Import retry requested"
+    from app.importing.execution import restart_confirmation
+
+    restart_confirmation(entry)
     operation.status = "queued"
     operation.job_id = await enqueue(db, "organization.publish", operation_id=str(operation.id))
     db.add(AuditEvent(actor_id=admin.id, action="organization.import.retry", entity_id=entry.id))
+    from app.importing.entry_holds import after_entry_retry
+
+    await after_entry_retry(db, run.id)
     await db.commit()
     return await view(db, run)
 
@@ -367,7 +373,7 @@ async def review_bookdrop(
     if body.action == "reject":
         entry.state = "rejected"
         entry.message = (
-            "Marked rejected in Dewarr. The delivery receipt is retained to prevent "
+            "Marked rejected in BiblioHound. The delivery receipt is retained to prevent "
             "resending. Manage or discard the intake file in Grimmory."
         )
     elif body.action == "refresh":

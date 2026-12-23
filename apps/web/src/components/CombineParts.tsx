@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { Notice } from "../components";
+import { problemNames } from "../statusNames";
 
 type Status = components["schemas"]["CombineStatus"];
 
@@ -13,7 +14,7 @@ const STATES: Record<string, string> = {
   combined: "Combined into one book",
   separating: "Separating",
   separated: "Kept as separate parts",
-  "needs-attention": "Needs attention",
+  "needs-attention": problemNames["combine-failed"],
 };
 
 export const combineStateLabel = (state?: string | null) =>
@@ -127,8 +128,8 @@ export default function PartSets({ workId }: { workId: string }) {
     <section className="part-sets" aria-label="Books released in parts">
       <h3>Released in parts</h3>
       <p className="muted">
-        Once every part is in an Audiobookshelf library, Dewarr combines them
-        into one book with a Disc folder per part. It skips any part your
+        Once every part is in an Audiobookshelf library, BiblioHound combines
+        them into one book with a Disc folder per part. It skips any part your
         connected Audiobookshelf account has started listening to.
       </p>
       <ul>

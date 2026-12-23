@@ -148,7 +148,10 @@ class TransmissionClient(RpcTransport):
         if "torrent-duplicate" in result:
             raise AdapterError(
                 FailureKind.UNCERTAIN,
-                "Transmission reported a pre-existing torrent; it was not adopted.",
+                "Download not started: Transmission already has this release from an earlier "
+                "download, so BiblioHound did not add it again. If the book is already in your "
+                "library, cancel this request; otherwise remove the old transfer in "
+                "Transmission and search again.",
             )
         try:
             digest = hash_value(result["torrent-added"]["hashString"])

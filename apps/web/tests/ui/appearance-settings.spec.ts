@@ -104,6 +104,6 @@ test("cover shapes persist while legacy overlay preferences cannot hide overlays
     exact: true,
   });
   await expect(shelf.locator(".cover-owned")).toBeVisible();
-  await expect(shelf.locator(".cover-format.is-missing")).toBeVisible();
+  await expect(shelf.locator(".cover-format")).toHaveCount(1);
   await expect(shelf.locator(".cover-format.is-owned")).toBeVisible();
 });

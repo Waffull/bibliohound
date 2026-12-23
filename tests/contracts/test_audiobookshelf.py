@@ -290,7 +290,7 @@ async def test_library_items_that_cannot_be_read_are_kept_for_review(
     async with database() as db:
         finished = await db.get(Operation, operation)
         assert finished.status == "completed"
-        assert finished.message == "Synced 1 Audiobookshelf libraries. 3 items need review"
+        assert finished.message == "Synced 1 Audiobookshelf libraries. 3 items in Library review"
         assert finished.payload["review"] == {
             "total": 3,
             "needs_matching": 1,

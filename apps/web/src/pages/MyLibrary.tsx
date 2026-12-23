@@ -11,6 +11,7 @@ import type { components } from "../api/schema";
 import { BookCard, Empty, Loading, Notice } from "../components";
 import AssetMatchForm from "../components/AssetMatchForm";
 import CollectionContents from "./CollectionContents";
+import { bookNames, copyNames, reviewNames } from "../statusNames";
 
 type Asset = components["schemas"]["AssetView"];
 
@@ -466,11 +467,11 @@ export function LibraryAssets({
                         {(
                           {
                             present: asset.full_content
-                              ? "Available"
-                              : "Needs verification",
-                            stale: "Last known",
-                            "missing-suspected": "Checking",
-                            "missing-confirmed": "Missing",
+                              ? copyNames.available
+                              : copyNames.verify,
+                            stale: copyNames["last-known"],
+                            "missing-suspected": copyNames.checking,
+                            "missing-confirmed": bookNames.missing,
                             "scope-unavailable": "Access changed",
                             moved: "Moved",
                           } as Record<string, string>
@@ -598,7 +599,7 @@ export function LibraryAssets({
                           <Link to={`/books/${book.work_id}`}>
                             {book.title}
                           </Link>
-                          {!book.verified && " · Needs verification"}
+                          {!book.verified && ` · ${copyNames.verify}`}
                         </li>
                       ))}
                     </ul>
@@ -608,17 +609,19 @@ export function LibraryAssets({
                   <span className="status">
                     {(
                       {
-                        present: "Available",
-                        stale: "Last known availability",
-                        "missing-suspected": "Checking availability",
-                        "missing-confirmed": "Missing",
+                        present: copyNames.available,
+                        stale: copyNames["last-known"],
+                        "missing-suspected": copyNames.checking,
+                        "missing-confirmed": bookNames.missing,
                         "scope-unavailable": "Access changed",
                         moved: "Moved",
                       } as Record<string, string>
                     )[asset.state] || asset.state.replaceAll("-", " ")}
                   </span>
                   {asset.match_status === "needs-review" && (
-                    <span className="status">Needs matching</span>
+                    <span className="status">
+                      {reviewNames["needs-matching"]}
+                    </span>
                   )}
                   <div className="button-row">
                     <a href={asset.open_url} target="_blank" rel="noreferrer">

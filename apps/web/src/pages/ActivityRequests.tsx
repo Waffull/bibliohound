@@ -7,6 +7,7 @@ import {
   Check,
   ChevronRight,
   ClipboardCheck,
+  ListChecks,
   CircleAlert,
   CircleCheck,
   LoaderCircle,
@@ -31,13 +32,20 @@ import { randomUUID } from "../randomUUID";
 import DownloadConstraints from "./DownloadConstraints";
 import DownloadRepair from "./DownloadRepair";
 import DownloadRecoveryDetails from "../components/DownloadRecoveryDetails";
+import ChooseRelease from "./ChooseRelease";
 import { EffectivePreferences } from "./PreferenceFields";
 import {
   nextRequestOffset,
   requestCountLabel,
   type RequestFilter,
 } from "./requestFilters";
-import { liveDownloadStates, statusLabel } from "./requestStatus";
+import {
+  alertStatuses,
+  chipState,
+  liveDownloadStates,
+  movingStatuses,
+} from "./requestStatus";
+import { requestNames as names, requestStatusName } from "../statusNames";
 import { EffectiveScope } from "./ScopeFields";
 
 type Request = components["schemas"]["RequestView"];
@@ -45,14 +53,17 @@ type Target = components["schemas"]["TargetView"];
 
 export type { RequestFilter };
 
+const nothingIn = (name: string) => `No requests in ${name}.`;
 const emptyCopy: Record<RequestFilter, string> = {
-  all: "No active requests.",
-  pending: "No requests are waiting for approval.",
-  downloading: "No downloads yet.",
-  library: "No requests are in the library yet.",
-  declined: "No declined requests.",
-  withdrawn: "No withdrawn requests.",
-  review: "No downloads need review.",
+  all: nothingIn(names.active),
+  pending: nothingIn(names.pending),
+  downloading: nothingIn(names.downloading),
+  library: nothingIn(names.library),
+  declined: nothingIn(names.declined),
+  withdrawn: nothingIn(names.withdrawn),
+  review: nothingIn(names.review),
+  waiting: nothingIn(names.waiting),
+  stuck: nothingIn(names.stuck),
 };
 
 function mediumLabel(slot: string) {
@@ -61,41 +72,11 @@ function mediumLabel(slot: string) {
   return "Ebook";
 }
 
-function chipState(label: string) {
-  if (
-    label === "Needs review" ||
-    label === "Source needs review" ||
-    label === "Download needs attention"
-  )
-    return "paused";
-  if (label === "Download not started") return "failed";
-  if (
-    [
-      "Preparing download",
-      "Searching sources",
-      "Waiting for source",
-      "Request queued",
-    ].includes(label)
-  )
-    return "downloading";
-  if (label === "In library") return "satisfied";
-  if (label === "Downloading" || label === "Importing") return "downloading";
-  if (
-    label === "Queued" ||
-    label === "Pending" ||
-    label === "Paused" ||
-    label === "Check inventory"
-  )
-    return "paused";
-  if (label === "Declined" || label === "Withdrawn") return "cancelled";
-  return "wanted";
-}
-
 function targetNotes(label: string, target: Target) {
   const redundant = new Set([
     label,
     "Request declined",
-    "Waiting for approval",
+    names.pending,
     "Acquisition pending; check download activity",
   ]);
   const parts = [
@@ -104,7 +85,13 @@ function targetNotes(label: string, target: Target) {
     target.repair_message,
     target.review_message,
     ...(target.transfer_notes ?? []),
-  ].filter((part): part is string => !!part && !redundant.has(part));
+  ].filter(
+    (part): part is string =>
+      !!part &&
+      !redundant.has(part) &&
+      // The structured hold below already says stage, reason and fix.
+      !(target.hold && part.startsWith("Stopped at ")),
+  );
   return [...new Set(parts)];
 }
 
@@ -155,11 +142,13 @@ function expectedStatus(request: Request) {
 
 export default function ActivityRequests({
   canManage,
+  admin = false,
   status,
   sort,
   q = "",
 }: {
   canManage: boolean;
+  admin?: boolean;
   status: RequestFilter;
   sort: "newest" | "title";
   q?: string;
@@ -179,7 +168,13 @@ export default function ActivityRequests({
               limit: 10,
               sort,
               q: q || undefined,
-              ...(status === "all" ? { active_only: true } : { status }),
+              // T25-6: a search on the Active tab looks through every request, so a
+              // finished one ("A Crown Imperilled", imported) is found too.
+              ...(status === "all"
+                ? q
+                  ? {}
+                  : { active_only: true }
+                : { status }),
             },
           },
         }),
@@ -194,6 +189,25 @@ export default function ActivityRequests({
     initial: 0,
     next: (page, pages, requested) => nextRequestOffset(page, pages, requested),
   });
+  // Keep the attention bar and the tab counts in step with this list (T-80): a Recheck or
+  // a finished import changes a row in the background, and the list polls faster than they do.
+  const rowStates = requests.data?.items
+    .flatMap((request) =>
+      request.targets.map(
+        (target) =>
+          `${target.attempt_id}:${target.attempt_state}:${target.import_state}:${target.needs_review}`,
+      ),
+    )
+    .join("|");
+  const seenStates = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (rowStates === undefined) return;
+    if (seenStates.current !== undefined && seenStates.current !== rowStates) {
+      void cache.invalidateQueries({ queryKey: ["requests", "attention"] });
+      void cache.invalidateQueries({ queryKey: ["requests", "counts"] });
+    }
+    seenStates.current = rowStates;
+  }, [rowStates, cache]);
   const refresh = async () => {
     await Promise.all(
       [
@@ -249,8 +263,26 @@ export default function ActivityRequests({
     },
   });
   const transfer = useMutation({
-    mutationFn: async ({ id, cancel }: { id: string; cancel: boolean }) => {
+    mutationFn: async ({
+      id,
+      cancel,
+      retryImport = false,
+    }: {
+      id: string;
+      cancel: boolean;
+      retryImport?: boolean;
+    }) => {
       const params = { path: { attempt_id: id } };
+      // T41: an administrator retries a held import from the request itself.
+      if (retryImport)
+        return result(
+          await api.POST(
+            "/api/acquisition/downloads/{attempt_id}/retry-import",
+            {
+              params,
+            },
+          ),
+        );
       return result(
         cancel
           ? await api.DELETE("/api/acquisition/downloads/{attempt_id}", {
@@ -263,6 +295,77 @@ export default function ActivityRequests({
     },
     onSuccess: refresh,
   });
+  const [chosenMessage, setChosenMessage] = useState<string | null>(null);
+  const searchNow = useMutation({
+    mutationFn: async (id: string) =>
+      result(
+        await api.POST("/api/requests/{intent_id}/search", {
+          params: { path: { intent_id: id } },
+        }),
+      ),
+    onSettled: refresh,
+  });
+  // T43: administrator actions on one, several or all requests.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  useEffect(() => setSelected(new Set()), [status, sort, q]);
+  const bulk = useMutation({
+    mutationFn: async ({
+      action,
+      ids,
+    }: {
+      action: BulkAction;
+      ids: string[];
+    }) =>
+      result(
+        await api.POST("/api/requests/bulk", {
+          body: { action, request_ids: ids },
+        }),
+      ),
+    onSuccess: async () => {
+      setSelected(new Set());
+      await refresh();
+    },
+  });
+  const selectAll = useMutation({
+    mutationFn: async () => {
+      const ids: string[] = [];
+      let offset: number | null | undefined = 0;
+      while (offset !== null && offset !== undefined && ids.length < 500) {
+        const page: components["schemas"]["RequestPage"] = result(
+          await api.GET("/api/requests", {
+            params: {
+              query: {
+                offset,
+                limit: 100,
+                sort,
+                q: q || undefined,
+                ...(status === "all"
+                  ? q
+                    ? {}
+                    : { active_only: true }
+                  : { status }),
+              },
+            },
+          }),
+        );
+        ids.push(...page.items.map((item) => item.id));
+        offset =
+          page.next_offset ??
+          (page.items.length === 100 && offset + 100 < page.total
+            ? offset + 100
+            : null);
+      }
+      return ids;
+    },
+    onSuccess: (ids) => setSelected(new Set(ids)),
+  });
+  const toggle = (id: string) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const claim = useMutation({
     mutationFn: async (target: Target) => {
       const revision = `${target.attempt_id}:${target.review_revision}`;
@@ -294,7 +397,10 @@ export default function ActivityRequests({
           withdraw.error ||
           decide.error ||
           transfer.error ||
-          claim.error
+          claim.error ||
+          searchNow.error ||
+          bulk.error ||
+          selectAll.error
         }
       />
       {requests.isPending && <ContentSkeleton />}
@@ -320,6 +426,38 @@ export default function ActivityRequests({
           {!requests.data.items.length && !requests.hasNextPage && (
             <p className="requests-empty">{emptyCopy[status]}</p>
           )}
+          {admin && requests.data.items.length > 0 && (
+            <BulkBar
+              count={selected.size}
+              pageIds={requests.data.items.map((item) => item.id)}
+              total={requests.data.total}
+              busy={bulk.isPending || selectAll.isPending}
+              onPage={(ids) => setSelected(new Set(ids))}
+              onAll={() => selectAll.mutate()}
+              onClear={() => setSelected(new Set())}
+              onAction={(action) => bulk.mutate({ action, ids: [...selected] })}
+            />
+          )}
+          {bulk.data && (
+            <div className="notice" role="status">
+              <p>
+                {bulk.data.done} done
+                {bulk.data.refused ? `, ${bulk.data.refused} not done` : ""}.
+              </p>
+              {bulk.data.refused > 0 && (
+                <ul>
+                  {bulk.data.items
+                    .filter((item) => !item.ok)
+                    .slice(0, 20)
+                    .map((item) => (
+                      <li key={item.id}>
+                        {item.id.slice(0, 8)}: {item.message}
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </div>
+          )}
           <div className="request-ledger-scroll">
             <table className="request-ledger">
               <caption className="sr-only">
@@ -343,11 +481,15 @@ export default function ActivityRequests({
                   key={request.id}
                   request={request}
                   canManage={canManage}
+                  selectable={admin}
+                  selected={selected.has(request.id)}
+                  onSelect={() => toggle(request.id)}
                   busy={
                     withdraw.isPending ||
                     decide.isPending ||
                     transfer.isPending ||
-                    claim.isPending
+                    claim.isPending ||
+                    searchNow.isPending
                   }
                   onWithdraw={(reason) =>
                     withdraw.mutate({ intent: request.id, reason })
@@ -360,12 +502,29 @@ export default function ActivityRequests({
                       expected: expectedStatus(request),
                     })
                   }
-                  onTransfer={(id, cancel) => transfer.mutate({ id, cancel })}
+                  onTransfer={(id, cancel, retryImport) =>
+                    transfer.mutate({ id, cancel, retryImport })
+                  }
                   onClaim={(target) => claim.mutate(target)}
+                  onSearchNow={() => searchNow.mutate(request.id)}
+                  onChosen={(message) => {
+                    setChosenMessage(message);
+                    refresh();
+                  }}
                 />
               ))}
             </table>
           </div>
+          {chosenMessage && (
+            <p className="notice" role="status">
+              {chosenMessage}
+            </p>
+          )}
+          {searchNow.data?.message && (
+            <p className="notice" role="status">
+              {searchNow.data.message}
+            </p>
+          )}
           {decide.data?.download_message && (
             <p className="notice" role="status">
               {decide.data.download_message}
@@ -396,20 +555,9 @@ function RequestCover({
       : null,
   ].filter((candidate): candidate is string => !!candidate);
   const [candidate, setCandidate] = useState(0);
+  // Item 13: a missing cover answers 204, and is never asked for again on this page; a
+  // retry would only repeat requests for covers known to be missing.
   const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    if (!failed || retry >= 2) return;
-    const timer = window.setTimeout(
-      () => {
-        setRetry((value) => value + 1);
-        setCandidate(0);
-        setFailed(false);
-      },
-      1500 * (retry + 1),
-    );
-    return () => window.clearTimeout(timer);
-  }, [failed, retry]);
   const selected = candidates[candidate];
   const src = selected?.startsWith("https://")
     ? `/api/catalog/cover-image?url=${encodeURIComponent(selected)}`
@@ -418,12 +566,8 @@ function RequestCover({
     <div className="request-cover" aria-hidden="true">
       {src && !failed ? (
         <img
-          key={`${candidate}:${retry}`}
-          src={
-            retry && src?.startsWith("/api/")
-              ? `${src}${src.includes("?") ? "&" : "?"}cover_retry=${retry}`
-              : src || undefined
-          }
+          key={candidate}
+          src={src || undefined}
           alt=""
           referrerPolicy="no-referrer"
           onError={() => {
@@ -449,8 +593,14 @@ function targetActions(
   request: Request,
   target: Target,
   canManage: boolean,
-  onTransfer: (attemptId: string, cancel: boolean) => void,
+  onTransfer: (
+    attemptId: string,
+    cancel: boolean,
+    retryImport?: boolean,
+  ) => void,
   onClaim: (target: Target) => void,
+  onSearchNow: () => void,
+  onChooseRelease: (slot: string) => void = () => {},
 ) {
   if (target.state === "satisfied") return [];
   const qualify = (label: string) =>
@@ -458,10 +608,28 @@ function targetActions(
       ? `${label} · ${mediumLabel(target.slot)}`
       : label;
   const actions: RowAction[] = [];
+  // T23-2: administrators choose one of the found releases on the request itself
+  // (first, so it is the row's visible action; Search now is under the details).
+  if (target.can_choose_release && target.state === "wanted")
+    actions.push({
+      key: `choose-${target.slot}`,
+      label: qualify("Choose a release"),
+      icon: ListChecks,
+      onSelect: () => onChooseRelease(target.slot),
+    });
+  // T22: the owner or an administrator searches a waiting request now; the
+  // automatic schedule restarts from this search. Nobody picks a release.
+  if (request.can_search_now && target.state === "wanted")
+    actions.push({
+      key: `search-now-${target.slot}`,
+      label: qualify("Search now"),
+      icon: RefreshCw,
+      onSelect: onSearchNow,
+    });
   if (target.next_action === "search" && request.can_open_book)
     actions.push({
       key: `search-${target.slot}`,
-      label: "Choose release",
+      label: "Browse sources",
       icon: Search,
       href: `/books/${request.work_id}?tab=sources&request=${request.id}&slot=${target.slot}`,
     });
@@ -492,6 +660,13 @@ function targetActions(
       icon: X,
       danger: true,
       onSelect: () => onTransfer(target.attempt_id!, true),
+    });
+  if (target.can_retry_import && target.attempt_id)
+    actions.push({
+      key: `retry-import-${target.slot}`,
+      label: qualify("Retry import"),
+      icon: RefreshCw,
+      onSelect: () => onTransfer(target.attempt_id!, false, true),
     });
   if (canManage && target.can_recheck && target.attempt_id)
     actions.push({
@@ -536,7 +711,7 @@ function ActionButton({
         title={action.label}
       >
         <Icon size={14} aria-hidden />
-        {!compact && action.label}
+        {action.label}
       </ContextLink>
     );
   return (
@@ -550,7 +725,7 @@ function ActionButton({
       onClick={action.onSelect}
     >
       <Icon size={14} aria-hidden />
-      {!compact && action.label}
+      {action.label}
     </button>
   );
 }
@@ -558,19 +733,33 @@ function ActionButton({
 function RequestCard({
   request,
   canManage,
+  selectable = false,
+  selected = false,
+  onSelect,
   busy,
   onWithdraw,
   onDecide,
   onTransfer,
   onClaim,
+  onSearchNow,
+  onChosen,
 }: {
+  selectable?: boolean;
+  selected?: boolean;
+  onSelect?: () => void;
   request: Request;
   canManage: boolean;
   busy: boolean;
   onWithdraw: (reasonId: string) => void;
   onDecide: (status: "approved" | "declined", download: boolean) => void;
-  onTransfer: (attemptId: string, cancel: boolean) => void;
+  onTransfer: (
+    attemptId: string,
+    cancel: boolean,
+    retryImport?: boolean,
+  ) => void;
   onClaim: (target: Target) => void;
+  onSearchNow: () => void;
+  onChosen: (message: string) => void;
 }) {
   const when = shortDate(request.created_at);
   const byline = [
@@ -581,6 +770,7 @@ function RequestCard({
     .filter(Boolean)
     .join(" · ");
   const [withdrawReason, setWithdrawReason] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState<string | null>(null);
   const requestActions: RowAction[] = [];
   if (request.can_decide)
     requestActions.push({
@@ -608,6 +798,8 @@ function RequestCard({
       canManage,
       onTransfer,
       onClaim,
+      onSearchNow,
+      setChoosing,
     );
     const primary = actions.find(
       (action) => !action.danger && !action.label.startsWith("Recheck"),
@@ -624,15 +816,10 @@ function RequestCard({
       {rows.map(({ target, primary, secondary }, index) => {
         const isExpanded = expanded === target.slot;
         const detailsId = `request-details-${request.id}-${target.slot}`;
-        const label = statusLabel(request, target);
-        const active = label === "Downloading";
-        const spinning = [
-          "Downloading",
-          "Importing",
-          "Preparing download",
-          "Searching sources",
-          "Request queued",
-        ].includes(label);
+        const state = target.status ?? "wanted";
+        const label = requestStatusName(state);
+        const active = state === "downloading";
+        const spinning = movingStatuses.has(state);
         const progress =
           typeof target.progress === "number"
             ? Math.max(0, Math.min(1, target.progress))
@@ -649,6 +836,15 @@ function RequestCard({
                   className="request-book-cell"
                   data-continuation={index > 0 || undefined}
                 >
+                  {selectable && index === 0 && (
+                    <input
+                      type="checkbox"
+                      className="request-select"
+                      checked={selected}
+                      onChange={onSelect}
+                      aria-label={`Select ${request.work_title}`}
+                    />
+                  )}
                   <RequestCover
                     key={`${request.work_id}:${request.can_open_book}:${request.cover_url}`}
                     title={request.work_title}
@@ -667,6 +863,12 @@ function RequestCard({
                       )}
                     </h2>
                     <p className="request-row-meta">{byline}</p>
+                    {index === 0 && request.also_waiting?.length ? (
+                      <p className="request-row-meta" role="note">
+                        Also waiting for this book:{" "}
+                        {request.also_waiting.join(", ")}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               </td>
@@ -684,7 +886,7 @@ function RequestCard({
                 <button
                   type="button"
                   className="request-status"
-                  data-state={chipState(label)}
+                  data-state={chipState(state)}
                   title={["View request details", ...notes].join(". ")}
                   aria-label={`${label}: ${request.work_title} ${mediumLabel(target.slot).toLowerCase()} request details`}
                   aria-expanded={isExpanded}
@@ -697,12 +899,9 @@ function RequestCard({
                       className="source-download-spinner"
                       aria-hidden
                     />
-                  ) : label === "In library" ? (
+                  ) : state === "library" ? (
                     <CircleCheck size={14} aria-hidden />
-                  ) : label === "Needs review" ||
-                    label === "Source needs review" ||
-                    label === "Download needs attention" ||
-                    label === "Download not started" ? (
+                  ) : alertStatuses.has(state) ? (
                     <CircleAlert size={14} aria-hidden />
                   ) : null}
                   {label}
@@ -712,23 +911,44 @@ function RequestCard({
                     aria-hidden
                   />
                 </button>
-                {[
-                  "Needs review",
-                  "Source needs review",
-                  "Searching sources",
-                  "Waiting for source",
-                  "Request queued",
-                  "Preparing download",
-                ].includes(label) && (
-                  <p className="request-status-hint">
-                    {target.review_message ||
-                      target.message ||
-                      (label === "Source needs review"
-                        ? "Choose a matching download source"
-                        : "Checking download files")}
-                  </p>
+                {target.hold ? (
+                  <div className="request-status-hint request-hold">
+                    <p>
+                      Stopped at {target.hold.stage}: {target.hold.reason}.
+                    </p>
+                    <p>To fix: {target.hold.fix}.</p>
+                    {target.review_path && (
+                      <p>
+                        <ContextLink to={target.review_path}>
+                          Open in file review
+                        </ContextLink>
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  [
+                    "review",
+                    "searching",
+                    "waiting",
+                    "request-queued",
+                    "preparing",
+                  ].includes(state) && (
+                    <p className="request-status-hint">
+                      {target.review_message ||
+                        target.message ||
+                        (target.selection_status === "held"
+                          ? "Choose a matching download source"
+                          : "Checking download files")}
+                    </p>
+                  )
                 )}
-                {label === "Queued" && target.attempt_message && (
+                {target.details && (
+                  <details className="request-status-details">
+                    <summary>Details</summary>
+                    <p>{target.details}</p>
+                  </details>
+                )}
+                {state === "queued" && target.attempt_message && (
                   <p className="request-status-hint">
                     {target.attempt_message}
                   </p>
@@ -737,7 +957,7 @@ function RequestCard({
               <td>
                 <div className="request-transfer-progress">
                   {target.state === "satisfied" ? (
-                    <span className="muted">Verified in library</span>
+                    <span className="muted">{names.library}</span>
                   ) : progress === 1 ? (
                     <span className="muted">Download complete</span>
                   ) : progress !== null ? (
@@ -852,7 +1072,7 @@ function RequestCard({
                       {request.reasons.map((reason) => (
                         <li key={reason.id}>
                           {reason.label}
-                          {reason.active ? "" : " · Withdrawn"}
+                          {reason.active ? "" : ` · ${names.withdrawn}`}
                           {reason.decision_note && (
                             <p>{reason.decision_note}</p>
                           )}
@@ -879,6 +1099,19 @@ function RequestCard({
           </Fragment>
         );
       })}
+      {choosing && (
+        <tr>
+          <td colSpan={7} className="request-dialog-cell">
+            <ChooseRelease
+              requestId={request.id}
+              title={request.work_title}
+              slot={choosing}
+              close={() => setChoosing(null)}
+              onChosen={onChosen}
+            />
+          </td>
+        </tr>
+      )}
       {withdrawReason && (
         <tr>
           <td colSpan={7} className="request-dialog-cell">
@@ -968,5 +1201,94 @@ function RequestDetails({ request }: { request: Request }) {
         </div>
       )}
     </details>
+  );
+}
+
+type BulkAction = components["schemas"]["BulkInput"]["action"];
+
+const bulkActions: { action: BulkAction; label: string; danger?: boolean }[] = [
+  { action: "retry", label: "Search or retry now" },
+  { action: "approve", label: "Approve" },
+  { action: "choose-next", label: "Choose another release" },
+  {
+    action: "reject-release",
+    label: "Reject release and search again",
+    danger: true,
+  },
+  { action: "remove", label: "Remove request", danger: true },
+];
+
+function BulkBar({
+  count,
+  pageIds,
+  total,
+  busy,
+  onPage,
+  onAll,
+  onClear,
+  onAction,
+}: {
+  count: number;
+  pageIds: string[];
+  total: number;
+  busy: boolean;
+  onPage: (ids: string[]) => void;
+  onAll: () => void;
+  onClear: () => void;
+  onAction: (action: BulkAction) => void;
+}) {
+  const [confirming, setConfirming] = useState<BulkAction | null>(null);
+  const chosen = bulkActions.find((item) => item.action === confirming);
+  return (
+    <div
+      className="request-bulk-bar"
+      role="toolbar"
+      aria-label="Actions on selected requests"
+    >
+      <span role="status">
+        {count ? `${count} selected` : "Tick a request to use these"}
+      </span>
+      <button type="button" disabled={busy} onClick={() => onPage(pageIds)}>
+        Select this page
+      </button>
+      <button type="button" disabled={busy} onClick={onAll}>
+        Select all {total}
+      </button>
+      <button type="button" disabled={busy || !count} onClick={onClear}>
+        Clear selection
+      </button>
+      {bulkActions.map((item) => (
+        <button
+          key={item.action}
+          type="button"
+          disabled={busy || !count}
+          data-danger={item.danger || undefined}
+          onClick={() =>
+            item.danger ? setConfirming(item.action) : onAction(item.action)
+          }
+        >
+          {item.label}
+        </button>
+      ))}
+      {chosen && (
+        <span role="alert">
+          {chosen.label} for {count} request{count === 1 ? "" : "s"}?{" "}
+          <button
+            type="button"
+            data-danger
+            disabled={busy}
+            onClick={() => {
+              setConfirming(null);
+              onAction(chosen.action);
+            }}
+          >
+            Yes, {chosen.label.toLowerCase()}
+          </button>{" "}
+          <button type="button" onClick={() => setConfirming(null)}>
+            Keep them
+          </button>
+        </span>
+      )}
+    </div>
   );
 }

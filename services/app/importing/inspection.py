@@ -180,6 +180,7 @@ def inspect_epub(fd):
             if archive.getinfo(path).flag_bits & 1:
                 raise InspectionError("EPUB spine content is encrypted")
 
+        check_epub_rights(names)
         if "META-INF/encryption.xml" in names:
             check_epub_encryption(
                 ElementTree.fromstring(read("META-INF/encryption.xml")),
@@ -211,28 +212,89 @@ def inspect_epub(fd):
                 if node.text and node.text.strip()
             ][:30],
             "spine_entries": len(spine),
+            # T39: the book's own series tags, as Audiobookshelf and
+            # Grimmory read them: calibre:series / series_index, or EPUB 3
+            # belongs-to-collection with its group-position.
+            "series": epub_series(metadata),
         }
 
 
+def epub_series(metadata) -> list | None:
+    """[series name, position or None] from an EPUB package's metadata, else None."""
+    metas = metadata.findall("{*}meta")
+    named = {m.attrib.get("name"): (m.attrib.get("content") or "").strip() for m in metas}
+    name = named.get("calibre:series")
+    position = named.get("calibre:series_index")
+    if not name:
+        for m in metas:
+            if m.attrib.get("property") == "belongs-to-collection" and (m.text or "").strip():
+                name = m.text.strip()
+                ref = "#" + (m.attrib.get("id") or "")
+                position = next(
+                    (
+                        (r.text or "").strip()
+                        for r in metas
+                        if r.attrib.get("refines") == ref
+                        and r.attrib.get("property") == "group-position"
+                    ),
+                    None,
+                )
+                break
+    if not name:
+        return None
+    match = re.fullmatch(r"(\d{1,4})(?:\.0+)?|(\d{1,4}\.\d{1,2})", position or "")
+    value = (match.group(1) or match.group(2).rstrip("0").rstrip(".")) if match else None
+    return [name[:300], value]
+
+
+OBFUSCATION_ALGORITHMS = {
+    "http://www.idpf.org/2008/embedding": "IDPF font obfuscation",
+    "http://ns.adobe.com/pdf/enc#RC": "Adobe font obfuscation",
+}
+FONT_TYPES = {
+    "font/ttf",
+    "font/otf",
+    "font/woff",
+    "font/woff2",
+    "font/sfnt",
+    "font/opentype",
+    "font/truetype",
+    "application/font-sfnt",
+    "application/vnd.ms-opentype",
+    "application/font-woff",
+    "application/font-woff2",
+    "application/x-font-ttf",
+    "application/x-font-otf",
+    "application/x-font-truetype",
+    "application/x-font-opentype",
+    "application/x-font-woff",
+}
+DRM_FIX = "can't be imported. Reject this download and pick another release"
+
+
+def drm(detail: str) -> InspectionError:
+    return InspectionError(f"EPUB is DRM-protected ({detail}); {DRM_FIX}")
+
+
+def check_epub_rights(names) -> None:
+    """Adobe ADEPT and similar DRM ship a rights file next to encryption.xml."""
+    if "META-INF/rights.xml" in names:
+        raise drm("META-INF/rights.xml is present")
+
+
 def check_epub_encryption(document, package_path, manifest, spine_paths, archive):
-    """Allow only IDPF font obfuscation; no content is decrypted or rewritten.
+    """Allow only font obfuscation (IDPF or Adobe); no content is decrypted or rewritten.
 
     https://www.w3.org/TR/epub-33/#sec-obfuscation-specifying
+    Font obfuscation only scrambles embedded fonts so they cannot be reused outside
+    the book; the text stays readable. Any other algorithm, or obfuscation of a file
+    that is not a font, is DRM or unreadable content and stays held.
     """
     ocf = "{urn:oasis:names:tc:opendocument:xmlns:container}"
     enc = "{http://www.w3.org/2001/04/xmlenc#}"
-    font_types = {
-        "font/ttf",
-        "font/otf",
-        "font/woff",
-        "font/woff2",
-        "application/font-sfnt",
-        "application/vnd.ms-opentype",
-        "application/font-woff",
-    }
-    reason = "EPUB declares unsupported encrypted resources; review is required"
+    malformed = "EPUB META-INF/encryption.xml is not plain font obfuscation ({}); " + DRM_FIX
     if document.tag != f"{ocf}encryption" or not len(document):
-        raise InspectionError(reason)
+        raise InspectionError(malformed.format("no encrypted entries listed"))
     fonts, non_fonts = set(), set(spine_paths)
     names = set(archive.namelist())
     for item in manifest:
@@ -240,32 +302,36 @@ def check_epub_encryption(document, package_path, manifest, spine_paths, archive
         if href.scheme or href.netloc or href.query or href.fragment:
             continue
         path = epub_resource_path(package_path, href.path)
-        (fonts if item.attrib.get("media-type") in font_types else non_fonts).add(path)
+        media = (item.attrib.get("media-type") or "").strip().lower()
+        (fonts if media in FONT_TYPES else non_fonts).add(path)
     for data in document:
         if data.tag != f"{enc}EncryptedData" or sorted(node.tag for node in data) != sorted(
             [f"{enc}EncryptionMethod", f"{enc}CipherData"]
         ):
-            raise InspectionError(reason)
+            raise drm("an encrypted entry carries key or extra encryption data")
         method = data.find(f"{enc}EncryptionMethod")
         cipher = data.find(f"{enc}CipherData")
-        if (
-            method.attrib.get("Algorithm") != "http://www.idpf.org/2008/embedding"
-            or len(method)
-            or len(cipher) != 1
-            or cipher[0].tag != f"{enc}CipherReference"
-            or len(cipher[0])
-        ):
-            raise InspectionError(reason)
-        href = urlsplit(cipher[0].attrib.get("URI", ""))
+        algorithm = method.attrib.get("Algorithm", "")
+        if len(cipher) != 1 or cipher[0].tag != f"{enc}CipherReference" or len(cipher[0]):
+            raise drm("an encrypted entry has inline or transformed cipher data")
+        uri = cipher[0].attrib.get("URI", "")
+        href = urlsplit(uri)
         if href.scheme or href.netloc or href.query or href.fragment:
-            raise InspectionError(reason)
+            raise InspectionError(malformed.format(f"reference {uri[:120]!r} is not a file"))
         # CipherReference is relative to the container root, not encryption.xml or the OPF.
         path = epub_resource_path("root", href.path)
-        if path not in fonts or path in non_fonts or path not in names:
-            raise InspectionError(reason)
+        if algorithm not in OBFUSCATION_ALGORITHMS or len(method):
+            raise drm(f"{path} is encrypted with {algorithm[:120] or 'no algorithm'}")
+        if path not in fonts or path in non_fonts:
+            raise drm(
+                f"{OBFUSCATION_ALGORITHMS[algorithm]} is applied to {path}, which is not "
+                "declared as a font"
+            )
+        if path not in names:
+            raise InspectionError(malformed.format(f"{path} is listed but missing"))
         info = archive.getinfo(path)
         if info.file_size == 0 or info.flag_bits & 1:
-            raise InspectionError(reason)
+            raise InspectionError(malformed.format(f"{path} is empty or ZIP-encrypted"))
 
 
 def epub_resource_path(package_path, href):

@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.adapters.audiobookshelf import Audiobookshelf
 from app.adapters.contracts import AdapterError, FailureKind
@@ -48,6 +48,7 @@ from app.importing.covers import CoverError, fetch_cover
 from app.importing.destinations import destination_configuration
 from app.importing.failures import import_failure
 from app.importing.filesystem import beneath, digest, directory
+from app.importing.matching import pending_review_waived
 from app.importing.naming import AUDIO, EBOOK
 from app.importing.ownership import already_owned
 from app.importing.publication import (
@@ -127,7 +128,9 @@ async def context(db, entry, token, *, lock=False):
         )
         .limit(1)
     )
-    if conflicts:
+    if conflicts and not pending_review_waived(
+        (plan.document or {}).get("matching_evidence"), entry.group_id, entry.version_id
+    ):
         raise PublicationError("Resolve this catalog version's metadata conflict first")
     try:
         await verify_contents(db, entry.expected_metadata.get("collection_contents", []), lock=lock)
@@ -260,6 +263,33 @@ def _size_matches(expected_bytes: int, file) -> bool:
     if getattr(file, "size_unit", "byte") != "kilobyte":
         return file.size == expected_bytes
     return abs(file.size - expected_bytes) < 1024
+
+
+async def batch_publishing(entry_id) -> bool:
+    """Another import into the same library destination has not published yet.
+
+    The last book of a batch asks for the scan; the others confirm from the folder
+    watcher or from that scan (their next check scans if the book is still absent)."""
+    async with session_factory()() as db:
+        entry = await db.get(ImportEntry, entry_id)
+        return bool(
+            await db.scalar(
+                select(ImportEntry.id)
+                .join(Operation, Operation.id == ImportEntry.operation_id)
+                .where(
+                    ImportEntry.destination_id == entry.destination_id,
+                    ImportEntry.id != entry.id,
+                    ImportEntry.state.in_(("queued", "publishing")),
+                    ImportEntry.published_at.is_(None),
+                    # Only books being published now: a job queued or running.
+                    text(
+                        "EXISTS (SELECT 1 FROM book_queue.procrastinate_jobs j "
+                        "WHERE j.id = operations.job_id AND j.status IN ('todo', 'doing'))"
+                    ),
+                )
+                .limit(1)
+            )
+        )
 
 
 def detection_needs_another_scan(kind, capabilities, *, published_now, found) -> bool:
@@ -612,6 +642,19 @@ async def record_metadata_handoff(entry_id, token, item, persistence):
         current.receipt = {**current.receipt, "grimmory_metadata": handoff}
 
 
+LIBRARY_CHANGING = {"Library inventory changed during confirmation; retry detection"}
+# Held messages of a published book whose library was busy or changing while BiblioHound read
+# it (the adapters' own texts). Earlier builds held these after one try; they are checked
+# again on their own (``entry_holds.retry_library_busy``).
+LIBRARY_BUSY = {
+    *LIBRARY_CHANGING,
+    "Library size changed during sync. Try again.",
+    "Library pagination repeated an item.",
+    "Library pagination did not make progress.",
+    "Grimmory returned inconsistent page counts.",
+}
+
+
 async def find_item(adapter, entry, library_external_id, *, before_metadata=None):
     page, expected_total, found = 0, None, []
     folder = str(
@@ -673,7 +716,64 @@ async def find_item(adapter, entry, library_external_id, *, before_metadata=None
     return current
 
 
-async def finish_state(entry_id, token, state, message, *, receipt=None):
+async def current_staging_route(db, entry, spec):
+    """The staging folder this entry publishes through now (see ``current_staging``)."""
+    from app.importing.storage import storage_route, storage_settings
+
+    if entry.receipt or entry.published_at:
+        return spec.staging_root
+    root_key = ((entry.configuration or {}).get("destination") or {}).get("root_key")
+    route = storage_route(await storage_settings(db), root_key) if root_key else None
+    return route.staging_root if route else spec.staging_root
+
+
+async def current_staging(db, entry, spec):
+    """T37: an import that has staged and published nothing yet
+    uses the staging folder configured now, so moving staging out of the library (Grimmory's
+    folder watcher stays on) reaches imports planned before the change."""
+    from app.importing.storage import storage_route, storage_settings
+
+    if entry.receipt or entry.published_at:
+        return spec
+    root_key = ((entry.configuration or {}).get("destination") or {}).get("root_key")
+    route = storage_route(await storage_settings(db), root_key) if root_key else None
+    if route is None or (route.staging_root, route.journal_root) == (
+        spec.staging_root,
+        spec.journal_root,
+    ):
+        return spec
+    spec = spec.model_copy(
+        update={"staging_root": route.staging_root, "journal_root": route.journal_root}
+    )
+    entry.specification = spec.model_dump(mode="json")
+    await db.commit()
+    logger.info("Import %s now stages in %s (current staging route)", entry.id, route.staging_root)
+    return spec
+
+
+# T42: a library that is still changing is checked again after
+# 1, 2, 4, 8 and then every 15 minutes until it settles; never held after one try.
+CONFIRM_BACKOFF = (60, 120, 240, 480, 900)
+
+
+def restart_confirmation(entry) -> None:
+    """A retried entry's detection window and backoff start now (requeue, admin retry)."""
+    entry.configuration = {
+        **(entry.configuration or {}),
+        "confirmation": {"since": datetime.now(UTC).isoformat(), "attempts": 0},
+    }
+
+
+def confirmation_started(entry):
+    """When this entry's current detection window began: its publication or its retry."""
+    since = ((entry.configuration or {}).get("confirmation") or {}).get("since")
+    started = datetime.fromisoformat(since) if since else None
+    if entry.published_at and (started is None or entry.published_at > started):
+        return entry.published_at
+    return started
+
+
+async def finish_state(entry_id, token, state, message, *, receipt=None, backoff=False):
     async with session_factory()() as db, db.begin():
         entry = await db.get(ImportEntry, entry_id, with_for_update=True)
         if entry.run_token != token:
@@ -685,8 +785,22 @@ async def finish_state(entry_id, token, state, message, *, receipt=None):
         if state == "skipped":
             entry.reserved = False
             await capacity.release_import(db, entry)
+        delay = 60
+        tracked = (entry.configuration or {}).get("confirmation") or {}
+        if backoff:
+            attempts = int(tracked.get("attempts") or 0)
+            delay = CONFIRM_BACKOFF[min(attempts, len(CONFIRM_BACKOFF) - 1)]
+            entry.configuration = {
+                **entry.configuration,
+                "confirmation": {**tracked, "attempts": attempts + 1},
+            }
+        elif tracked.get("attempts"):
+            entry.configuration = {
+                **entry.configuration,
+                "confirmation": {**tracked, "attempts": 0},
+            }
         entry.next_check_at = (
-            datetime.now(UTC) + timedelta(minutes=1)
+            datetime.now(UTC) + timedelta(seconds=delay)
             if state in {"awaiting-library", "queued"}
             else None
         )
@@ -698,6 +812,10 @@ async def finish_state(entry_id, token, state, message, *, receipt=None):
             else "failed"
         )
         operation.message = message
+        # A held step of an automatic import is shown and notified on its request.
+        from app.importing import entry_holds
+
+        await entry_holds.entry_state_changed(db, entry)
 
 
 async def confirm_observation(db, current, integration, library, item, observed_cover, actor_id):
@@ -801,6 +919,10 @@ async def confirm_observation(db, current, integration, library, item, observed_
     from app.importing.colocate import enqueue_for_import
 
     await enqueue_for_import(db, current, library, integration)
+    # The request's automatic import finishes with its last entry (and drops any hold).
+    from app.importing import entry_holds
+
+    await entry_holds.entry_state_changed(db, current)
     return version, contents, asset
 
 
@@ -881,6 +1003,7 @@ async def execute(operation_id: UUID, *, client_factory=None, checkpoint=lambda 
             library_name = "Grimmory" if integration.kind == "grimmory" else "Audiobookshelf"
             spec = PublicationSpec.model_validate(entry.specification)
             receipt = entry.receipt
+            spec = await current_staging(db, entry, spec)
         async with factory(url, secret) as adapter:
             stage = "Connecting to the library"
             capabilities = await verify_backend(
@@ -1004,7 +1127,10 @@ async def execute(operation_id: UUID, *, client_factory=None, checkpoint=lambda 
                         )
                     )
             stage = "Confirming the library copy"
-            if capabilities["scan_capable"] and published_now:
+            # T42: one library scan after a batch of moves, not one
+            # per book; each scan re-reads the library while the others confirm.
+            batch_busy = await batch_publishing(entry_id)
+            if capabilities["scan_capable"] and published_now and not batch_busy:
                 await adapter.scan(external_library)
 
             async def before_metadata(item, persistence):
@@ -1020,12 +1146,17 @@ async def execute(operation_id: UUID, *, client_factory=None, checkpoint=lambda 
                 item = await find_item(
                     adapter, entry, external_library, before_metadata=before_metadata
                 )
-            if item is None and capabilities["scan_capable"] and not published_now:
+            if (
+                item is None
+                and capabilities["scan_capable"]
+                and not published_now
+                and not batch_busy
+            ):
                 await adapter.scan(external_library)
                 item = await find_item(
                     adapter, entry, external_library, before_metadata=before_metadata
                 )
-            if detection_needs_another_scan(
+            if not batch_busy and detection_needs_another_scan(
                 integration.kind,
                 capabilities,
                 published_now=published_now,
@@ -1038,9 +1169,8 @@ async def execute(operation_id: UUID, *, client_factory=None, checkpoint=lambda 
             if item is None:
                 async with session_factory()() as db:
                     current = await db.get(ImportEntry, entry_id)
-                    overdue = current.published_at and datetime.now(
-                        UTC
-                    ) - current.published_at > timedelta(minutes=30)
+                    started = confirmation_started(current)
+                    overdue = started and datetime.now(UTC) - started > timedelta(minutes=30)
                 await finish_state(
                     entry_id,
                     token,
@@ -1092,24 +1222,36 @@ async def execute(operation_id: UUID, *, client_factory=None, checkpoint=lambda 
             if isinstance(error, (PublicationError, AdapterError))
             else import_failure(error, stage)
         )
+        # T37: the log line says why, not only the error class.
         logger.warning(
-            "Import %s failed during %s (%s, errno=%s)",
+            "Import %s stopped at %s: %s (%s, errno=%s)",
             entry_id,
             stage,
+            message,
             type(error).__name__,
             getattr(error, "errno", None),
         )
-        transient = isinstance(error, AdapterError) and error.kind in {
-            FailureKind.UNAVAILABLE,
-            FailureKind.TIMEOUT,
-            FailureKind.RATE_LIMIT,
-            FailureKind.UNCERTAIN,
-        }
+        transient = (
+            isinstance(error, AdapterError)
+            and error.kind
+            in {
+                FailureKind.UNAVAILABLE,
+                FailureKind.TIMEOUT,
+                FailureKind.RATE_LIMIT,
+                FailureKind.UNCERTAIN,
+            }
+        ) or (isinstance(error, PublicationError) and str(error) in LIBRARY_CHANGING)
         async with session_factory()() as db:
             current = await db.get(ImportEntry, entry_id)
-            waiting = bool(
-                transient
-                and current.published_at
-                and datetime.now(UTC) - current.published_at < timedelta(minutes=30)
-            )
-        await finish_state(entry_id, token, "awaiting-library" if waiting else "held", message)
+            published = bool(current.published_at)
+        # T42: a published book whose library is busy or changing
+        # waits and is checked again with backoff, however long ago it was published; it
+        # was held after one try when the publication was over 30 minutes old.
+        waiting = transient and published
+        await finish_state(
+            entry_id,
+            token,
+            "awaiting-library" if waiting else "held",
+            message,
+            backoff=waiting,
+        )

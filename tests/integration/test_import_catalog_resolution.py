@@ -77,8 +77,12 @@ async def test_unavailable_catalog_does_not_assert_a_fresh_edition(
     with pytest.raises(AdapterError) as caught:
         await resolution.provider_lookup("hardcover", inputs(), facts(), "ebook", "requester-token")
     assert caught.value.kind == kind
-    assert "private-provider-response" not in str(caught.value)
+    message = str(caught.value)
+    assert "requester-token" not in message
     if fault == "quota":
+        # T42: a named service's own answer is quoted, shortened, to tell refusals apart.
+        assert message.startswith("Hardcover refused the request (HTTP 429)")
+        assert len(message) < 220
         assert caught.value.retry_after == 3600
 
 

@@ -27,4 +27,6 @@ def test_reviewed_collection_subtitle_still_requires_same_primary_title_and_auth
     conflicts = request_file_conflicts(work, {"source": "mam"}, facts, reviewed_collection=True)
     assert (not conflicts) == accepted
     if accepted:
-        assert request_file_conflicts(work, {"source": "mam"}, facts)
+        # Item 11 (fork, 2026-12-11): a descriptive subtitle after the complete title
+        # names the same book outside a reviewed collection too.
+        assert not request_file_conflicts(work, {"source": "mam"}, facts)

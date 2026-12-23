@@ -151,3 +151,74 @@ def test_supported_layout_still_requires_structured_author_agreement_and_catalog
     assert authors(title, authors=["Other Writer"]) == []
     assert authors(title, position=None) == []
     assert authors(title) == ["Stephen King"]
+
+
+def _named(title, book, writers, source="prowlarr", release_authors=()):
+    release = SimpleNamespace(
+        source=source, title=title, raw_title=title, authors=list(release_authors)
+    )
+    return indexer_title_authors(release, {"title": book, "authors": writers, "series": []})
+
+
+@pytest.mark.parametrize(
+    "title,book,writers",
+    [
+        # 0.9.3 variant rule (2026-12-09): every written form of the same words.
+        ("The Island of Dr. Moreau - H.G. Wells", "The Island of Doctor Moreau", ["H. G. Wells"]),
+        ("Wells, H. G. - The Island of Doctor Moreau", "The Island of Dr Moreau", ["H.G. Wells"]),
+        ("Time Machine, The - HG Wells (2004) [Retail]", "The Time Machine", ["H. G. Wells"]),
+        (
+            "20,000 Leagues Under the Sea by Jules Verne",
+            "Twenty Thousand Leagues Under the Sea",
+            ["Jules Verne"],
+        ),
+        ("Nineteen Eighty-Four - George Orwell", "1984", ["George Orwell"]),
+        ("Henry 8 - William Shakespeare", "Henry VIII", ["William Shakespeare"]),
+        (
+            "The Colour of Magic - Terry Pratchett, Nigel Planer",
+            "The Color of Magic",
+            ["Terry Pratchett"],
+        ),
+        ("Saint Joan - Shaw, George Bernard", "St. Joan", ["George Bernard Shaw"]),
+        ("Pride & Prejudice - Jane Austen", "Pride and Prejudice", ["Jane Austen"]),
+    ],
+)
+def test_release_names_corroborate_variant_forms(title, book, writers):
+    assert _named(title, book, writers) == writers
+
+
+@pytest.mark.parametrize(
+    "title,book,writers",
+    [
+        # Word order, a different number and a different author still fail.
+        ("Moreau Island of Doctor - H.G. Wells", "The Island of Doctor Moreau", ["H. G. Wells"]),
+        ("Henry VII - William Shakespeare", "Henry VIII", ["William Shakespeare"]),
+        ("The Time Machine - Stephen Baxter", "The Time Machine", ["H. G. Wells"]),
+        ("The Time Machine Abridged - H.G. Wells", "The Time Machine", ["H. G. Wells"]),
+        (
+            "The Island of Dr. Moreau - H.G. Wells.zip",
+            "The Island of Doctor Moreau",
+            ["H. G. Wells"],
+        ),
+    ],
+)
+def test_release_names_with_other_words_do_not_corroborate(title, book, writers):
+    assert _named(title, book, writers) == []
+
+
+def test_structured_release_author_in_another_form_counts():
+    assert _named(
+        "The Island of Dr. Moreau - H.G. Wells",
+        "The Island of Doctor Moreau",
+        ["H. G. Wells"],
+        release_authors=["Wells, H.G."],
+    ) == ["H. G. Wells"]
+    assert (
+        _named(
+            "The Island of Dr. Moreau - H.G. Wells",
+            "The Island of Doctor Moreau",
+            ["H. G. Wells"],
+            release_authors=["Stephen Baxter"],
+        )
+        == []
+    )

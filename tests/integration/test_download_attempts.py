@@ -1,11 +1,13 @@
 # ruff: noqa: F811
 import asyncio
+import contextlib
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import event, func, select, text, update
 
 from app.adapters.contracts import AdapterError, DownloadFile, FailureKind, SubmissionReceipt
@@ -537,7 +539,8 @@ async def test_completion_enqueues_review_not_ownership(client, database, select
         intent = await db.get(AcquisitionIntent, selection.intent_id)
     detail = (await client.get("/api/requests/" + str(intent.id))).json()
     assert detail["targets"][0]["state"] == "wanted"
-    assert detail["targets"][0]["message"] == "Acquisition pending; check download activity"
+    # T38: the status names the real stage (downloaded, no automatic import yet).
+    assert detail["targets"][0]["message"] == "Downloaded; waiting for the import to start."
     assert detail["targets"][0]["source_artifact_id"] == str(selection.artifact_id)
 
 
@@ -780,36 +783,136 @@ async def test_same_torrent_for_another_work_and_connection_alias_is_claimed_onc
     assert (await start(client, second, "second-pack-download")).status_code == 202
 
 
-async def test_other_owner_cannot_read_cancel_or_recheck(client, database, selected):
+@contextlib.asynccontextmanager
+async def other_session(client, database, username, role):
     import httpx
 
     from app.security import hash_password
 
-    saved = (await start(client, selected)).json()
     async with database() as db, db.begin():
         db.add(
             User(
-                username="other-admin",
-                display_name="Other",
-                role="admin",
+                username=username,
+                display_name=username.replace("-", " ").title(),
+                role=role,
                 password_hash=hash_password("another long password"),
             )
         )
-    async with httpx.AsyncClient(
+    other = httpx.AsyncClient(
         transport=client._transport,
         base_url="http://testserver",
         headers={"Origin": "http://testserver"},
-    ) as other:
-        login = await other.post(
-            "/api/auth/login", json={"username": "other-admin", "password": "another long password"}
-        )
-        other.headers["X-CSRF-Token"] = login.json()["csrf_token"]
-        path = "/api/acquisition/downloads/" + saved["id"]
+    )
+    login = await other.post(
+        "/api/auth/login", json={"username": username, "password": "another long password"}
+    )
+    other.headers["X-CSRF-Token"] = login.json()["csrf_token"]
+    try:
+        yield other
+    finally:
+        await other.aclose()
+
+
+async def test_other_owner_cannot_read_cancel_or_recheck(client, database, selected):
+    saved = (await start(client, selected)).json()
+    path = "/api/acquisition/downloads/" + saved["id"]
+    async with other_session(client, database, "other-member", "member") as other:
         assert (await other.get(path)).status_code == 404
         assert (await other.delete(path)).status_code == 404
         assert (await other.post(path + "/recheck")).status_code == 404
         assert (await other.get("/api/acquisition/downloads")).json()["total"] == 0
         assert (await start(other, selected)).status_code == 404
+
+
+async def test_admin_views_but_cannot_cancel_or_start_another_users_download(
+    client, database, selected
+):
+    """D7c: an admin may view any download and Recheck a held one; Cancel stays owner-only."""
+    saved = (await start(client, selected)).json()
+    path = "/api/acquisition/downloads/" + saved["id"]
+    async with other_session(client, database, "other-admin", "admin") as other:
+        viewed = await other.get(path)
+        assert viewed.status_code == 200, viewed.text
+        assert viewed.json()["can_cancel"] is False
+        assert viewed.json()["can_recheck"] is False  # queued, not held
+        assert (await other.delete(path)).status_code == 404
+        assert (await other.post(path + "/recheck")).status_code == 409
+        assert (await other.get("/api/acquisition/downloads")).json()["total"] == 0
+        assert (await start(other, selected)).status_code == 404
+
+
+async def held_notifications(database, attempt_id):
+    from app.db.models import NotificationEvent
+
+    async with database() as db:
+        return await db.scalar(
+            select(func.count()).where(
+                NotificationEvent.subject_id == attempt_id,
+                NotificationEvent.event_type == "operation.held",
+            )
+        )
+
+
+@pytest.mark.parametrize("outcome", ["fails-again", "resumes"])
+async def test_admin_recheck_of_a_held_download_is_recorded_and_notifies_once(
+    client, database, selected, downloader, selection_route, monkeypatch, outcome
+):
+    from app.db.models import AuditEvent
+
+    saved = (await start(client, selected)).json()
+    identifier = UUID(saved["id"])
+    await downloads.run(identifier)
+    assert (await row(database, saved["id"])).state == "downloading"
+
+    class Unreachable(Client):
+        async def find(self, **kwargs):
+            raise AdapterError(FailureKind.ROUTE, "qBittorrent rejected the saved address")
+
+    async with database() as db:
+        descriptor = (await db.get(AcquisitionSelection, UUID(selected["id"]))).frozen["descriptor"]
+    broken = Unreachable(database, descriptor)
+    monkeypatch.setattr(downloads, "QbitClient", lambda *args: broken)
+    await downloads.run(identifier)
+    assert (await row(database, saved["id"])).state == "held"
+    announced = await held_notifications(database, identifier)
+    assert announced == 1
+
+    path = "/api/acquisition/downloads/" + saved["id"]
+    async with other_session(client, database, "night-admin", "admin") as admin:
+        card = (await admin.get("/api/requests/" + selection_route["intent_id"])).json()
+        assert card["targets"][0]["can_recheck"] is True
+        assert card["targets"][0]["can_cancel"] is False
+        assert card["targets"][0]["can_view_download_history"] is True
+        accepted = await admin.post(path + "/recheck")
+        assert accepted.status_code == 202, accepted.text
+        admin_id = (await admin.get("/api/auth/me")).json()["user"]["id"]
+
+    attempt = await row(database, saved["id"])
+    assert [entry["by"] for entry in attempt.receipt[downloads.ADMIN_RECHECKS]] == [admin_id]
+    async with database() as db:
+        audit = await db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "acquisition.download.admin-recheck",
+                AuditEvent.entity_id == identifier,
+            )
+        )
+        assert str(audit.actor_id) == admin_id
+    # The owner sees who rechecked their download.
+    notes = (await client.get("/api/requests/" + selection_route["intent_id"])).json()["targets"][
+        0
+    ]["transfer_notes"]
+    assert any(note.startswith("Rechecked by Night Admin (admin) · ") for note in notes)
+
+    if outcome == "resumes":
+        monkeypatch.setattr(downloads, "QbitClient", lambda *args: downloader)
+    async with database() as db, db.begin():
+        (await db.get(DownloadAttempt, identifier)).next_check_at = None
+    await downloads.run(identifier)
+    expected = "held" if outcome == "fails-again" else "downloading"
+    assert (await row(database, saved["id"])).state == expected
+    # One "held" notification per hold: a failed admin Recheck sends no second one.
+    assert await held_notifications(database, identifier) == announced
+    assert downloader.calls.count("submit") == 1
 
 
 async def test_dispatch_is_disabled_until_explicitly_activated(
@@ -1089,3 +1192,291 @@ async def test_collection_start_acknowledgement_keeps_polling_without_restarting
     assert downloader.calls.count("submit") == 1
     assert downloader.calls.count("select-files") == 1
     assert downloader.calls.count("start-transfer") == 1
+
+
+def unreachable_qbittorrent(monkeypatch, failure):
+    """The real qBittorrent adapter, talking to a client whose Web API hangs or is down (#80)."""
+    import httpx
+
+    from app.adapters.qbittorrent import QbitClient
+
+    def handler(request):
+        raise failure("fixture", request=request)
+
+    monkeypatch.setattr(
+        downloads,
+        "QbitClient",
+        lambda *args: QbitClient(*args, transport=httpx.MockTransport(handler)),
+    )
+
+
+async def submitted(client, database, selected, downloader):
+    saved = (await start(client, selected)).json()
+    await downloads.run(UUID(saved["id"]))
+    attempt = await row(database, saved["id"])
+    assert attempt.state == "downloading"
+    return attempt.id
+
+
+async def held_events(database, attempt_id):
+    from app.db.models import NotificationEvent
+
+    async with database() as db:
+        return await db.scalar(
+            select(func.count()).where(
+                NotificationEvent.subject_id == attempt_id,
+                NotificationEvent.event_type == "operation.held",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("ReadTimeout", "qBittorrent did not respond in time."),
+        ("ConnectError", "qBittorrent could not be reached."),
+    ],
+)
+async def test_status_check_timeout_backs_off_instead_of_holding(
+    client, database, selected, downloader, monkeypatch, failure, message
+):
+    import httpx
+
+    identifier = await submitted(client, database, selected, downloader)
+    unreachable_qbittorrent(monkeypatch, getattr(httpx, failure))
+    for count, minutes in [(1, 1), (2, 2), (3, 4)]:
+        before = datetime.now(UTC)
+        await downloads.run(identifier)
+        attempt = await row(database, str(identifier))
+        assert attempt.state == "downloading", attempt.message
+        assert attempt.message.startswith(message)
+        assert attempt.receipt[downloads.STATUS_FAILURES]["count"] == count
+        wait = attempt.next_check_at - before
+        assert timedelta(minutes=minutes) <= wait < timedelta(minutes=minutes, seconds=30)
+    assert downloader.calls.count("submit") == 1
+    assert await held_events(database, identifier) == 0
+
+
+async def test_backoff_is_capped_and_cleared_by_a_successful_check(
+    client, database, selected, downloader, monkeypatch
+):
+    import httpx
+
+    identifier = await submitted(client, database, selected, downloader)
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.receipt = {
+            **(attempt.receipt or {}),
+            downloads.STATUS_FAILURES: {"count": 9, "since": datetime.now(UTC).isoformat()},
+        }
+    unreachable_qbittorrent(monkeypatch, httpx.ReadTimeout)
+    before = datetime.now(UTC)
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.next_check_at - before <= downloads.STATUS_RETRY_MAX + timedelta(seconds=30)
+    assert attempt.next_check_at - before >= downloads.STATUS_RETRY_MAX
+    monkeypatch.setattr(downloads, "QbitClient", lambda *args: downloader)
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.state == "downloading"
+    assert downloads.STATUS_FAILURES not in (attempt.receipt or {})
+    assert downloader.calls.count("submit") == 1
+
+
+@pytest.mark.parametrize("previous", ["downloading", "uncertain"])
+async def test_status_checks_park_after_a_day_and_notify_once(
+    client, database, selected, downloader, monkeypatch, previous
+):
+    import httpx
+
+    identifier = await submitted(client, database, selected, downloader)
+    since = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.state = previous
+        attempt.receipt = {
+            **(attempt.receipt or {}),
+            downloads.STATUS_FAILURES: {"count": 40, "since": since},
+        }
+    unreachable_qbittorrent(monkeypatch, httpx.ReadTimeout)
+    before = await held_events(database, identifier)
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.state == "held" and attempt.next_check_at is None
+    assert "Recheck" in attempt.message and len(attempt.message) <= 300
+    assert await held_events(database, identifier) == before + 1
+    # A later Recheck that fails again parks it again without a second notification.
+    await downloads.run(identifier)
+    assert (await row(database, str(identifier))).state == "held"
+    assert await held_events(database, identifier) == before + 1
+    assert downloader.calls.count("submit") == 1
+
+
+async def park(database, identifier, since):
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.receipt = {
+            **(attempt.receipt or {}),
+            downloads.STATUS_FAILURES: {"count": 40, "since": since},
+        }
+
+
+async def test_park_message_shows_the_failure_start_in_utc(
+    client, database, selected, downloader, monkeypatch
+):
+    import httpx
+
+    identifier = await submitted(client, database, selected, downloader)
+    # Stored with another offset (as a manual test write did): still printed in UTC.
+    started = datetime.now(UTC) - timedelta(hours=25)
+    await park(database, identifier, started.astimezone(timezone(timedelta(hours=-5))).isoformat())
+    unreachable_qbittorrent(monkeypatch, httpx.ConnectError)
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.state == "held"
+    assert f"failing since {started:%Y-%m-%d %H:%M} UTC." in attempt.message
+
+
+@pytest.mark.parametrize(
+    ("error", "expect_park"),
+    [
+        (AdapterError(FailureKind.UNAVAILABLE, "qBittorrent could not be reached."), True),
+        (
+            HTTPException(409, "Saved acquisition settings changed; review the download route"),
+            False,
+        ),
+    ],
+)
+async def test_check_refused_before_the_client_call_keeps_its_reason(
+    client, database, selected, downloader, monkeypatch, error, expect_park
+):
+    """T-80 C2: a Recheck of a parked download whose pre-check fails (#80)."""
+    identifier = await submitted(client, database, selected, downloader)
+    since = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    await park(database, identifier, since)
+
+    async def refused(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(downloads, "authority", refused)
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.state == "held" and attempt.next_check_at is None
+    if expect_park:
+        # A client outage stays on the back-off/park path: counted, parked, announced once.
+        assert attempt.message.startswith("qBittorrent could not be reached. Automatic checks")
+        assert attempt.receipt[downloads.STATUS_FAILURES]["count"] == 41
+        assert attempt.receipt[downloads.STATUS_FAILURES]["since"] == since
+        assert await held_notifications(database, identifier) == 1
+        await downloads.run(identifier)
+        assert (await row(database, str(identifier))).receipt[downloads.STATUS_FAILURES][
+            "count"
+        ] == 42
+        assert await held_notifications(database, identifier) == 1
+    else:
+        assert attempt.message == (
+            "Download access, request or saved settings need review: "
+            "Saved acquisition settings changed; review the download route"
+        )
+    assert downloader.calls.count("submit") == 1
+
+
+async def test_legacy_unreachable_holds_are_rearmed_once_and_resume(
+    client, database, selected, downloader
+):
+    from app.jobs.tasks import rearm_downloads
+
+    identifier = await submitted(client, database, selected, downloader)
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.state, attempt.message = "held", "qBittorrent could not be reached."
+        attempt.next_check_at = None
+    await rearm_downloads(0)
+    attempt = await row(database, str(identifier))
+    assert attempt.next_check_at is not None and "rearmed_at" in attempt.receipt
+    # Rate-limited: a second sweep within 6 h leaves the row alone.
+    async with database() as db, db.begin():
+        (await db.get(DownloadAttempt, identifier)).next_check_at = None
+    async with database() as db, db.begin():
+        assert await downloads.rearm_unreachable(db) == 0
+    await downloads.run(identifier)
+    attempt = await row(database, str(identifier))
+    assert attempt.state == "downloading"
+    assert downloader.calls.count("submit") == 1
+
+
+async def test_other_holds_are_not_rearmed(client, database, selected, downloader):
+    identifier = await submitted(client, database, selected, downloader)
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.state = "held"
+        attempt.message = "Downloader identity changed after submission; review it"
+        attempt.next_check_at = None
+    async with database() as db, db.begin():
+        assert await downloads.rearm_unreachable(db) == 0
+    assert (await row(database, str(identifier))).next_check_at is None
+
+
+async def test_normal_download_sends_no_held_notification(client, database, selected, downloader):
+    """Status checks of a healthy download never look like a hold (upstream #99)."""
+    identifier = await submitted(client, database, selected, downloader)
+    for _ in range(3):
+        async with database() as db, db.begin():
+            (await db.get(DownloadAttempt, identifier)).lease_until = None
+        await downloads.run(identifier)
+        assert (await row(database, str(identifier))).state == "downloading"
+    assert await held_events(database, identifier) == 0
+
+
+async def test_transfer_appearing_within_the_window_sends_no_notification(
+    client, database, selected, downloader
+):
+    saved = (await start(client, selected)).json()
+    identifier = UUID(saved["id"])
+    visible, downloader.states = None, []
+
+    async def hide():
+        nonlocal visible
+        visible, downloader.states = downloader.states, []
+
+    original = downloader.submit
+
+    async def submit(*args, **kwargs):
+        receipt = await original(*args, **kwargs)
+        await hide()
+        return receipt
+
+    downloader.submit = submit
+    await downloads.run(identifier)
+    attempt = await row(database, saved["id"])
+    assert attempt.state == "submitting" and attempt.next_check_at is not None
+    assert "submitted_at" in attempt.receipt
+    downloader.states = visible
+    await downloads.run(identifier)
+    assert (await row(database, saved["id"])).state == "downloading"
+    assert await held_events(database, identifier) == 0
+    assert downloader.calls.count("submit") == 1
+
+
+async def test_transfer_never_appearing_notifies_once_after_the_window(
+    client, database, selected, downloader
+):
+    identifier = await submitted(client, database, selected, downloader)
+    downloader.states = []
+    await downloads.run(identifier)
+    assert (await row(database, str(identifier))).state == "downloading"
+    assert await held_events(database, identifier) == 0
+    async with database() as db, db.begin():
+        attempt = await db.get(DownloadAttempt, identifier)
+        attempt.state = "submitting"
+        attempt.receipt = {
+            **attempt.receipt,
+            "submitted_at": (datetime.now(UTC) - timedelta(minutes=11)).isoformat(),
+        }
+    for _ in range(3):
+        await downloads.run(identifier)
+        attempt = await row(database, str(identifier))
+        assert attempt.state == "uncertain"
+        assert attempt.message.startswith("qBittorrent never showed this download")
+    assert await held_events(database, identifier) == 1
+    assert downloader.calls.count("submit") == 1

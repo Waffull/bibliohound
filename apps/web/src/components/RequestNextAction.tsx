@@ -1,21 +1,13 @@
 import { Link } from "react-router-dom";
 import type { components } from "../api/schema";
+import { requestStatusName } from "../statusNames";
 
 type Request = components["schemas"]["RequestView"];
 type Target = components["schemas"]["TargetView"];
 
 export function requestTargetLabel(target: Target) {
   if (target.next_action === "selected-release") return "Release selected";
-  if (target.next_action === "downloads") return "Acquisition pending";
-  return (
-    {
-      wanted: "Wanted",
-      satisfied: "Available",
-      paused: "Paused",
-      cancelled: "Cancelled",
-      "awaiting-inventory": "Check inventory",
-    }[target.state] || target.state
-  );
+  return requestStatusName(target.status ?? "wanted");
 }
 
 export default function RequestNextAction({

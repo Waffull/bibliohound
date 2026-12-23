@@ -9,7 +9,7 @@ from app.adapters.contracts import AdapterError
 from app.adapters.nzb_descriptor import NzbDescriptor
 from app.adapters.source_releases import SourceRelease
 from app.adapters.torrent_descriptor import TorrentDescriptor
-from app.api.dependencies import Database, Member
+from app.api.dependencies import Database, Member, ReleaseChooser
 from app.api.metadata import adapter_http_error
 from app.db.models import SourceArtifact, SourceConnection
 from app.domain.source_artifacts import resolve_mam
@@ -50,7 +50,7 @@ async def artifact_view(db, identifier, user_id):
 
 @router.post("/sources/mam/releases/{source_id}/artifact", response_model=SourceArtifactView)
 async def resolve_artifact(
-    user: Member, db: Database, source_id: str = Path(pattern=r"^[1-9][0-9]{0,17}$")
+    user: ReleaseChooser, db: Database, source_id: str = Path(pattern=r"^[1-9][0-9]{0,17}$")
 ):
     user_id = user.id
     await db.rollback()
@@ -67,7 +67,7 @@ async def get_artifact(artifact_id: UUID, user: Member, db: Database):
 
 
 @router.get("/source-artifacts/{artifact_id}/torrent", response_class=Response)
-async def save_torrent(artifact_id: UUID, user: Member, db: Database):
+async def save_torrent(artifact_id: UUID, user: ReleaseChooser, db: Database):
     from app.domain.source_artifacts import artifact_bytes
 
     row = await db.get(SourceArtifact, artifact_id)

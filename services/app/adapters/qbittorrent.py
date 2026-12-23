@@ -23,6 +23,7 @@ from app.adapters.contracts import (
     DownloadState,
     FailureKind,
     SubmissionReceipt,
+    transport_failure,
 )
 from app.adapters.http import configured_url
 
@@ -348,11 +349,11 @@ class QbitClient:
                         )
                 return status, bytes(content)
         except (httpx.HTTPError, TimeoutError) as error:
+            if not mutating:
+                raise transport_failure(error, "qBittorrent") from error
             raise AdapterError(
-                FailureKind.UNCERTAIN if mutating else FailureKind.ROUTE,
-                "qBittorrent submission outcome is unknown. Reconcile before submitting again."
-                if mutating
-                else "qBittorrent could not be reached.",
+                FailureKind.UNCERTAIN,
+                "qBittorrent submission outcome is unknown. Reconcile before submitting again.",
             ) from error
 
     async def _login(self):

@@ -138,7 +138,8 @@ async def test_either_falls_back_to_other_medium_without_restarting_the_empty_se
     saved = await activate(client, f, await preview(client, f, include_work_ids=[f["work"]]))
     for _ in range(7):
         await tick(database, saved, force_books=True)
-    assert calls == ["ebook", "audio"]
+    # T35: the empty ebook search tries its two passes; the audio release is found at once.
+    assert calls == ["ebook", "ebook", "audio"]
     assert f["source"]["qbit"].calls.count("submit") == 1
     async with database() as db:
         book = await db.scalar(select(ListAcquisitionBook))

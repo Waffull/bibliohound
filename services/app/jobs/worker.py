@@ -1,7 +1,10 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
+import threading
+from collections import deque
 
 from app.config import get_settings
 from app.db.session import get_engine, session_factory
@@ -9,6 +12,29 @@ from app.jobs.queue import get_queue, recovery_queue
 from app.recovery import active_restore, restore_pending, runtime_lease
 
 logger = logging.getLogger(__name__)
+
+# Worker pools by name and the queues each one serves. "background" serves every other
+# task queue except "recovery" (see run_pools). Readiness reads the same mapping.
+POOLS = (
+    ("control", frozenset({"system", "notifications"})),
+    ("files", frozenset({"imports", "inspection"})),
+    ("inventory", frozenset({"inventory"})),
+    ("confirmation", frozenset({"confirmation"})),
+    ("background", None),
+    ("catalog-cache", frozenset({"catalog-cache"})),
+)
+# A pool that stops is restarted after POOL_RESTART_DELAY seconds, doubling up to
+# POOL_RESTART_MAX_DELAY (reset once a pool has run for half the window). More than
+# POOL_RESTART_LIMIT restarts within POOL_RESTART_WINDOW seconds stops the worker
+# process instead, so the container supervisor restarts it.
+POOL_RESTART_DELAY = 1
+POOL_RESTART_MAX_DELAY = 60
+POOL_RESTART_LIMIT = 5
+POOL_RESTART_WINDOW = 600
+# After giving up, a normal exit waits for running jobs, which can hang. The process is
+# then forced to exit after this many seconds; jobs still marked running are retried on
+# the next start, as after Docker's kill. Normal shutdown (SIGTERM) has no limit.
+POOL_GIVE_UP_EXIT_SECONDS = 30
 
 
 async def recover_observation_jobs(queue):
@@ -72,6 +98,7 @@ async def recover_stalled_jobs() -> None:
                 "acquisition.download",
                 "acquisition.recover-download",
                 "acquisition.reject-download",
+                "acquisition.files-gone",
                 "acquisition.downloads.schedule",
                 "acquisition.reconcile",
                 "acquisition.fulfillment",
@@ -143,46 +170,73 @@ async def run_worker() -> None:
 
 
 async def run_pools(queue):
-    control = {"system", "notifications"}
-    files = {"imports", "inspection"}
-    inventory = {"inventory"}
-    confirmation = {"confirmation"}
-    catalog_cache = {"catalog-cache"}
-    remaining = (
-        {task.queue for task in queue.tasks.values()}
-        - control
-        - files
-        - inventory
-        - confirmation
-        - catalog_cache
-        - {"recovery"}
-    )
+    remaining = {task.queue for task in queue.tasks.values()} - {"recovery"}
+    for _, queues in POOLS:
+        remaining -= queues or set()
     # One slot per work class, plus two bounded display-refresh slots so a slow
     # provider does not hold up every visible card. Provider rate limits still
     # apply across both slots. File work remains separate from control jobs.
     async with asyncio.TaskGroup() as workers:
-        for index, queues in enumerate(
-            (control, files, inventory, confirmation, remaining, catalog_cache)
-        ):
+        for name, queues in POOLS:
             workers.create_task(
-                queue.run_worker_async(
-                    queues=sorted(queues),
-                    concurrency=2 if queues == catalog_cache else 1,
-                    name=(
-                        "control",
-                        "files",
-                        "inventory",
-                        "confirmation",
-                        "background",
-                        "catalog-cache",
-                    )[index],
+                supervised_pool(
+                    queue,
+                    queues=sorted(remaining if queues is None else queues),
+                    concurrency=2 if name == "catalog-cache" else 1,
+                    name=name,
                     install_signal_handlers=False,
-                    listen_notify=index == 0,
+                    listen_notify=name == "control",
                     fetch_job_polling_interval=1,
                     update_heartbeat_interval=10,
                     stalled_worker_timeout=60,
                 )
             )
+
+
+async def supervised_pool(queue, *, name, **options):
+    # procrastinate stops a pool and returns normally when one of its side tasks fails
+    # (heartbeat, periodic deferrer, or the control pool's LISTEN reconnect). The other
+    # pools and the process keep running, so without this the pool's queues stall
+    # silently (#115). Exceptions still propagate and stop the process as before.
+    loop = asyncio.get_running_loop()
+    restarts = deque()
+    delay = POOL_RESTART_DELAY
+    while True:
+        started = loop.time()
+        await queue.run_worker_async(name=name, **options)
+        now = loop.time()
+        if now - started > POOL_RESTART_WINDOW / 2:
+            delay = POOL_RESTART_DELAY
+        restarts.append(now)
+        while restarts and now - restarts[0] > POOL_RESTART_WINDOW:
+            restarts.popleft()
+        if len(restarts) > POOL_RESTART_LIMIT:
+            force_exit_after(POOL_GIVE_UP_EXIT_SECONDS)
+            raise RuntimeError(
+                f"Worker pool {name} stopped {len(restarts)} times in "
+                f"{POOL_RESTART_WINDOW // 60} minutes"
+            )
+        logger.error(
+            "Worker pool %s stopped unexpectedly; restarting in %ss (restart %s)",
+            name,
+            delay,
+            len(restarts),
+        )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, POOL_RESTART_MAX_DELAY)
+
+
+def force_exit_after(seconds):
+    # A thread, not the event loop, so the exit happens even if a job blocks the loop.
+    def exit_now():
+        logger.critical("Worker did not stop within %ss after giving up; forcing exit", seconds)
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        os._exit(1)
+
+    timer = threading.Timer(seconds, exit_now)
+    timer.daemon = True
+    timer.start()
 
 
 if __name__ == "__main__":

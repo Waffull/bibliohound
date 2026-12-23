@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
+import { bookNames, requestNames } from "../statusNames";
 
 type Preview = components["schemas"]["CsvPreview"];
 const fields = [
@@ -318,8 +319,8 @@ export default function ListCsv({ listId }: { listId: string }) {
                           </Link>{" "}
                           ·{" "}
                           {row.availability?.owned
-                            ? "In your library"
-                            : "Not confirmed in library"}
+                            ? requestNames.library
+                            : bookNames["not-in-library"]}
                         </p>
                       ) : (
                         <p className="muted">

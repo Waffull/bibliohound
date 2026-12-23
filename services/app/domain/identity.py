@@ -10,8 +10,10 @@ from app.db.models import AssetContains, LibraryAsset, ProviderObject, Version, 
 from app.domain.catalog_language import catalog_language
 from app.domain.catalog_titles import (
     credit_key,
+    display_base_sql,
     display_title,
     display_title_sql,
+    distinct_work_subtitle,
     identity_authors,
     parse_title_labels,
     recording_kind,
@@ -123,6 +125,9 @@ async def _recording_candidates(db, item, key, label):
             or catalog_language(candidate.language) == catalog_language(item.language)
         )
     ]
+    if not rows:
+        # Only when the exact keys find nothing: the existing matches never change.
+        rows = await _named_candidates(db, item, label, set())
     by_root = {}
     for candidate in rows:
         root = await canonical_work(db, candidate.id)
@@ -133,8 +138,40 @@ async def _recording_candidates(db, item, key, label):
     return list(by_root.values())
 
 
+async def _named_candidates(db, item, label, seen):
+    """T43: catalog books found by the main title, kept when the
+    release-matching rules name them (one catalog author in full; a subtitle after the full
+    title is optional) - co-authored books and long library subtitles."""
+    from app.domain.book_identity import library_choice
+
+    if not label or not item.authors:
+        return []
+    main = label.split(":", 1)[0].strip()
+    if len(main) < 3:
+        return []
+    found = (
+        await db.scalars(
+            select(Work)
+            .where(
+                Work.metadata_fields["identity_rejected"].astext.is_distinct_from("true"),
+                Work.redirect_to.is_(None),
+                or_(display_base_sql(Work.title) == main, display_title_sql(Work.title) == label),
+            )
+            .limit(25)
+        )
+    ).all()
+    return [
+        work
+        for work in found
+        if work.id not in seen
+        and not _library_copy(work)
+        and not distinct_work_subtitle(work.title or "")
+        and library_choice(item, [work]) is work
+    ]
+
+
 def _library_copy(work):
-    """A book Dewarr created from a library item, not one from a catalog or an admin."""
+    """A book BiblioHound created from a library item, not one from a catalog or an admin."""
     fields = work.metadata_fields or {}
     return (
         work.provisional
@@ -188,6 +225,21 @@ def _relabel(work, item, key):
         work.authors = kept
 
 
+def still_names(item, old: dict, work) -> bool:
+    """The item still names its linked book: the title and authors did not change since the
+    match, or (T31) the changed ones still name the book by the title and author rule. The
+    language is not part of this question (T44: a library may correct it)."""
+    title, authors = old.get("title", ""), old.get("authors", [])
+    key = library_key(item.title, item.authors)
+    if library_key(title, authors) == key and (key or title == item.title):
+        return True
+    from app.domain.book_identity import library_names
+
+    return _same_recording_label(item.title, item.authors, title, authors) or library_names(
+        item, work, languages=False
+    )
+
+
 async def resolve_abs_work(db: AsyncSession, item: ABSItem, link: ProviderObject) -> Work | None:
     if link.manual_lock:
         return await db.get(Work, link.work_id) if link.work_id else None
@@ -201,12 +253,9 @@ async def resolve_abs_work(db: AsyncSession, item: ABSItem, link: ProviderObject
         if current.redirect_to:
             current = await canonical_work(db, current.id)
         old = link.snapshot or {}
-        if old and library_key(old.get("title", ""), old.get("authors", [])) != key:
-            if not _same_recording_label(
-                item.title, item.authors, old.get("title", ""), old.get("authors", [])
-            ):
-                link.match_status = "needs-review"
-                return None
+        if old and not still_names(item, old, current):
+            link.match_status = "needs-review"
+            return None
         if _shelf_duplicate(current, item, key):
             _relabel(current, item, key)
             others = [
@@ -223,7 +272,10 @@ async def resolve_abs_work(db: AsyncSession, item: ABSItem, link: ProviderObject
         return current
     candidates = await _recording_candidates(db, item, key, label)
     if len(candidates) > 1:
-        chosen = _choose(candidates)
+        from app.domain.book_identity import library_choice
+
+        # T31: duplicate catalog records of one book, or one candidate the matcher names.
+        chosen = _choose(candidates) or library_choice(item, candidates)
         if not chosen:
             link.match_status = "needs-review"
             return None
@@ -351,18 +403,111 @@ def item_part(item) -> tuple[int, int] | None:
     return None
 
 
-def version_changed(item: ABSItem, link: ProviderObject, medium: str) -> bool:
-    """Changed recording/edition evidence requires review, even with a locked work match."""
+def changed_fields(item: ABSItem, link: ProviderObject, medium: str) -> list[str]:
+    """The edition fields that differ from the ones the match was made with."""
     if not link.version_id or not link.snapshot:
-        return False
+        return []
     fields = ["language", "year", "abridged", "identifiers"]
     if medium == "audio":
         fields.append("narrators")
-    # A field Dewarr could not read, now or at the last match, is missing evidence,
+    # A field BiblioHound could not read, now or at the last match, is missing evidence,
     # not a different recording.
     unread = set(item.read_issues) | set(link.snapshot.get("read_issues") or [])
     if unread & {"isbn", "asin"}:
         unread.add("identifiers")
-    fields = [field for field in fields if field not in unread]
     current = item.model_dump(mode="json")
-    return any(link.snapshot.get(field) != current.get(field) for field in fields)
+    return [
+        field
+        for field in fields
+        if field not in unread and link.snapshot.get(field) != current.get(field)
+    ]
+
+
+def version_changed(item: ABSItem, link: ProviderObject, medium: str) -> bool:
+    """Changed recording/edition evidence is checked again, even with a locked work match."""
+    return bool(changed_fields(item, link, medium))
+
+
+# T44: what a library may correct without it being another edition.
+CORRECTABLE = {"language", "year", "identifiers"}
+
+
+def edition_decision(item, link, work, medium: str) -> tuple[str, str]:
+    """What a sync does with an item linked to ``work``: ("keep" | "update" | "review", why).
+
+    Shared by the inventory sync and the replay. Information that was empty and is now
+    filled in is never another edition. A corrected language, year or identifier updates
+    the edition while the title and author still name the book. A changed title or author,
+    or another narrator or abridgement, is reviewed.
+    """
+    old = link.snapshot or {}
+    fields = changed_fields(item, link, medium)
+    if fields or link.match_status == "needs-review":
+        if old and not still_names(item, old, work):
+            return "review", "the title or author changed and no longer names the linked book"
+    if not fields:
+        return "keep", "nothing changed since the match"
+    current = item.model_dump(mode="json")
+    empty = (None, "", [], {})
+    other = [
+        field
+        for field in fields
+        if field not in CORRECTABLE
+        and old.get(field) not in empty
+        and current.get(field) not in empty
+    ]
+    if other:
+        return "review", f"changed {', '.join(other)}: another recording"
+    return "update", f"the library filled in or corrected {', '.join(fields)}"
+
+
+async def update_edition(db, link, item, medium: str) -> None:
+    """Carry a corrected language, year or identifier to the linked edition.
+
+    An edition other records also use is left as it is; when it now contradicts this item,
+    the item gets the edition that fits (``resolve_abs_version``) instead.
+    """
+    version = await db.get(Version, link.version_id) if link.version_id else None
+    if not version:
+        return
+    shared = await db.scalar(
+        select(ProviderObject.id)
+        .where(ProviderObject.version_id == version.id, ProviderObject.id != link.id)
+        .limit(1)
+    ) or await db.scalar(
+        select(LibraryAsset.id)
+        .where(LibraryAsset.version_id == version.id, LibraryAsset.external_id != item.id)
+        .limit(1)
+    )
+    identifiers = {} if item_part(item) else dict(item.identifiers)
+    if shared:
+        language = (
+            version.language
+            and item.language
+            and catalog_language(version.language) != catalog_language(item.language)
+        )
+        if language or any(
+            version.identifiers.get(key) not in (None, value) for key, value in identifiers.items()
+        ):
+            link.version_id = None
+        return
+    old = link.snapshot or {}
+    work = await canonical_work(db, version.work_id)
+    if item.language:
+        # A book made from this library item carries the item's language.
+        locked = (work.metadata_fields or {}).get("fields", {}).get("language", {}).get("locked")
+        if (
+            _library_copy(work)
+            and not locked
+            and (not work.language or work.language == old.get("language"))
+        ):
+            work.language = item.language
+        version.language = item.language
+    if item.year:
+        version.publication_year = item.year
+    if identifiers:
+        version.identifiers = identifiers
+    if item.abridged is not None and version.abridged is None:
+        version.abridged = item.abridged
+    if medium == "audio" and item.narrators and not version.narrators:
+        version.narrators = item.narrators

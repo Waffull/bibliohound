@@ -1,6 +1,7 @@
 # ruff: noqa: F811
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -49,7 +50,10 @@ async def test_request_page_batches_reasons_and_targets(client, admin, database,
     metrics = {"requests": 20, "sql_statements": len(calls), "elapsed_seconds": elapsed}
     (tmp_path / "request-page-metrics.json").write_text(json.dumps(metrics))
     print(metrics)
-    assert len(calls) <= 260, "Request page repeated per-card reason/target reads"
+    # 0.9.3-test.4 adds one bounded same-book lookup per evaluated book (was 260).
+    # T43: +1 bounded query per waiting card for an administrator (other requests waiting
+    # for the same book).
+    assert len(calls) <= 290, f"Request page repeated per-card reason/target reads: {len(calls)}"
 
 
 async def test_targets_offer_only_appropriate_next_actions(client, admin, catalog, database):
@@ -281,7 +285,14 @@ async def test_approver_status_follows_the_requesters_library(client, admin, cat
 async def test_request_counts_are_scoped_and_include_pending_work(client, admin, catalog):
     saved = (await request(client, body(catalog, "audio")))["request"]
     counts = (await client.get("/api/requests/counts")).json()
-    assert counts == {"pending": 0, "downloading": 0, "review": 0, "active": 1}
+    # Every number is its list (T44); Active has one of its own in the menu (T44.1).
+    assert counts == {"pending": 0, "downloading": 0, "waiting": 0, "stuck": 0, "review": 0,
+                      "attention": 0, "library": 0, "declined": 0, "withdrawn": 0,
+                      "active": 0, "all": counts["all"], "sidebar_status": "attention"}  # fmt: skip
+    listed = (await client.get("/api/requests", params={"status": "pending"})).json()
+    assert listed["total"] == counts["pending"]
+    active = (await client.get("/api/requests", params={"active_only": True})).json()
+    assert active["total"] == len(active["items"]) == counts["all"]
     await client.delete(f"/api/requests/{saved['id']}/reasons/{saved['reasons'][0]['id']}")
     assert (await client.get("/api/requests/counts")).json()["active"] == 0
     await login_member(client)
@@ -310,3 +321,60 @@ async def test_old_quick_add_failure_is_hidden_after_a_source_is_started(
             )
         )
     assert (await client.get(f"/api/requests/quick-add/latest/{work_id}")).json() is None
+
+
+async def test_attention_counts_only_downloads_an_admin_must_resolve(
+    client, database, selected, downloader, selection_route
+):
+    """Admin bar (#80, D7a): held or stuck downloads count; ones still being checked do not."""
+    saved = (await start(client, selected)).json()
+    await downloads.run(UUID(saved["id"]))
+    intent = selection_route["intent_id"]
+    now = datetime.now(UTC)
+
+    async def attention(state, *, next_check=None, lease=None, message="Checking"):
+        async with database() as db, db.begin():
+            attempt = await db.get(DownloadAttempt, UUID(saved["id"]))
+            attempt.state, attempt.message = state, message
+            attempt.next_check_at, attempt.lease_until = next_check, lease
+        counts = (await client.get("/api/requests/attention")).json()
+        listed = (await client.get("/api/requests?status=attention")).json()
+        assert counts["complete"] is True
+        assert counts["total"] == counts["held_downloads"] + counts["review"]
+        assert [item["id"] for item in listed["items"]] == ([intent] if counts["total"] else [])
+        return counts["held_downloads"]
+
+    assert await attention("downloading", next_check=now + timedelta(seconds=10)) == 0
+    # v0.3.9 writes "uncertain" while a check runs or is scheduled: not a problem yet.
+    assert await attention("uncertain", lease=now + timedelta(minutes=1)) == 0
+    assert await attention("uncertain", next_check=now + timedelta(minutes=5)) == 0
+    # Nothing will look at it again.
+    assert await attention("uncertain", lease=now - timedelta(minutes=1)) == 1
+    assert await attention("held", message="Download parked after a day of failed checks") == 1
+
+
+async def test_attention_is_for_administrators_only(client, admin, catalog):
+    created = await client.post(
+        "/api/auth/users",
+        json={
+            "username": "reader",
+            "display_name": "Reader",
+            "password": "a long reader password",
+            "role": "requester",
+        },
+    )
+    assert created.status_code == 201, created.text
+    other = await session_for("reader", "a long reader password")
+    try:
+        assert (await other.get("/api/requests/attention")).status_code == 403
+        assert (await other.get("/api/requests?status=attention")).status_code == 403
+    finally:
+        await other.aclose()
+    assert (await client.get("/api/requests/attention")).json() == {
+        "held_downloads": 0,
+        "review": 0,
+        "waiting": 0,
+        "paused": 0,
+        "total": 0,
+        "complete": True,
+    }

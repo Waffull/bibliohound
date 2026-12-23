@@ -10,7 +10,7 @@ from app.adapters.contracts import AdapterError
 from app.adapters.source_releases import SourceRelease
 from app.adapters.source_releases import release_value as parse_release
 from app.api.audiobookbay import resolve as resolve_abb
-from app.api.dependencies import CurrentUser, Database, Member
+from app.api.dependencies import CurrentUser, Database, ReleaseChooser
 from app.api.metadata import adapter_http_error
 from app.api.operations import OperationView
 from app.api.prowlarr import resolve as resolve_prowlarr
@@ -265,7 +265,7 @@ async def search_detail(search_id: UUID, user: CurrentUser, db: Database):
 async def inspect(
     search_id: UUID,
     result_id: UUID,
-    user: Member,
+    user: ReleaseChooser,
     db: Database,
     use_wedge: bool = Query(False),
 ):
@@ -318,7 +318,7 @@ async def inspect(
 async def download_release(
     search_id: UUID,
     result_id: UUID,
-    user: Member,
+    user: ReleaseChooser,
     db: Database,
     idempotency_key: str = Header(min_length=8, max_length=160),
     use_wedge: bool = Query(False),
@@ -340,7 +340,11 @@ async def download_release(
     response_model=collection_review.CollectionPreview,
 )
 async def collection_preview(
-    search_id: UUID, result_id: UUID, user: Member, db: Database, artifact_id: UUID | None = None
+    search_id: UUID,
+    result_id: UUID,
+    user: ReleaseChooser,
+    db: Database,
+    artifact_id: UUID | None = None,
 ):
     response = await collection_review.preview(db, user, search_id, result_id, artifact_id)
     await db.commit()
@@ -355,7 +359,7 @@ async def collection_preview(
 async def collection_download(
     review_id: UUID,
     body: collection_review.CollectionDownload,
-    user: Member,
+    user: ReleaseChooser,
     db: Database,
     idempotency_key: str = Header(min_length=8, max_length=120),
 ):

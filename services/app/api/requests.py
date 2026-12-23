@@ -4,11 +4,12 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import String, and_, cast, exists, func, or_, select
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from sqlalchemy import String, and_, case, cast, exists, func, or_, select, text, union
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased
 
-from app.api.dependencies import CurrentUser, Database, Member
+from app.api.dependencies import Admin, CurrentUser, Database, Member
 from app.api.operations import OperationView
 from app.api.quick_add_feedback import QuickAddView, quick_add_view
 from app.db.models import (
@@ -49,6 +50,7 @@ from app.domain.acquisition import (
 )
 from app.domain.availability import owned_coverage
 from app.domain.display_requests import ExistingCopyHint, existing_copy_hints
+from app.domain.download_attempts import ADMIN_RECHECKS, admin_may_recheck
 from app.domain.list_series import SeriesPlanView
 from app.domain.permissions import (
     AUTO_APPROVE,
@@ -60,14 +62,38 @@ from app.domain.permissions import (
     has,
 )
 from app.domain.release_profiles import ProfileSnapshot
-from app.domain.request_approvals import approval_download_started
 from app.domain.request_preferences import PreferenceChoice, resolve
 from app.domain.work_graph import acquisition_lock, canonical_map, canonical_work, family_ids
+from app.importing import hold_reasons
+from app.status_names import PENDING_MESSAGE, PENDING_MESSAGES, status_name
 
 router = APIRouter(prefix="/requests", tags=["requests"])
 logger = logging.getLogger(__name__)
 # One filter page projects at most this many candidates. The rest resume from next_offset.
 _FILTER_SCAN_LIMIT = 40
+
+
+OPEN_REQUESTS = "requests.open"
+SEARCH_DATES = "t19_search_dates"
+NONE_QUALIFIED = "No release qualified for automatic download"
+
+
+async def last_search(db, intent_id):
+    """When a request was last searched; a request page reads every card's at once
+    (_request_relations), so one card costs no query."""
+    from app.domain.wanted_research import last_searched
+
+    cache = db.info.get(SEARCH_DATES)
+    if cache is not None and intent_id in cache[0]:
+        return cache[1].get(intent_id)
+    return (await last_searched(db, [intent_id])).get(intent_id)
+
+
+async def search_dates(db, intent_id):
+    """T19-2, T22: when a waiting request was last searched and is next searched."""
+    from app.domain.waiting_release import timing
+
+    return timing(await last_search(db, intent_id))
 
 
 class RequestInput(BaseModel):
@@ -79,10 +105,62 @@ class RequestInput(BaseModel):
     expected_preference_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+class HoldView(BaseModel):
+    """Where an import stopped, why, and what fixes it (0.9.3 structured hold reason)."""
+
+    stage: Literal["search", "download", "processing", "import", "library"]
+    code: str
+    reason: str
+    fix: str
+
+
+def file_review_for(target, user):
+    """T23 (C1): a hold whose fix is "In file review, …". Administrators get a link
+    straight to it; members, who cannot open file review, are told an administrator does it."""
+    fix = target.hold.fix if target.hold else ""
+    if "file review" not in fix.lower():
+        return
+    if user.role == "admin":
+        target.review_path = "/organization/inspections" + (
+            f"?inspection={target.inspection_id}" if target.inspection_id else ""
+        )
+    else:
+        target.hold = target.hold.model_copy(
+            update={
+                "fix": "nothing for you to do; an administrator reviews these files and "
+                "imports the right edition"
+            }
+        )
+
+
+def member_view(target, user):
+    """T41: a member sees one plain sentence that says what
+    happens next; the stage, reason and fix move to Details (administrators keep them)."""
+    if user.role == "admin" or not target.hold or target.state == "satisfied":
+        return
+    from app.domain.plain_messages import member_next
+
+    hold = target.hold
+    sentence = member_next(hold.stage, hold.code)
+    technical = f"Stopped at {hold.stage}: {hold.reason}."
+    target.details = technical if not target.details else f"{technical} {target.details}"
+    target.message = target.review_message = sentence
+    target.hold = None
+
+
+def _hold_view(record):
+    if not isinstance(record, dict) or not record.get("stage"):
+        return None
+    return HoldView(**{key: record[key] for key in ("stage", "code", "reason", "fix")})
+
+
 class TargetView(BaseModel):
     slot: str
     state: str
     message: str
+    # T37 (the plain-message rule): ``message`` is one plain sentence; the technical detail
+    # (counts, check names, release names for administrators) is folded here.
+    details: str | None = None
     source_artifact_id: UUID | None = None
     next_action: Literal["none", "search", "selected-release", "downloads", "book"] = "none"
     progress: float | None = None
@@ -91,11 +169,17 @@ class TargetView(BaseModel):
     client_state: str | None = None
     import_state: str | None = None
     selection_status: str | None = None
+    # T23-2: an administrator may choose one of the releases the last search found.
+    can_choose_release: bool = False
+    # T23 (C1): administrators open the held import in file review from the request.
+    review_path: str | None = None
     attempt_state: str | None = None
     attempt_id: UUID | None = None
     can_view_download_history: bool = False
     can_cancel: bool = False
     can_recheck: bool = False
+    # T41: an administrator retries a held import here.
+    can_retry_import: bool = False
     needs_review: bool = False
     shared_download: bool = False
     can_claim: bool = False
@@ -106,9 +190,14 @@ class TargetView(BaseModel):
     review_message: str | None = None
     attempt_message: str | None = None
     repair_message: str | None = None
+    hold: HoldView | None = None
     can_repair: bool = False
     shared_books: list[str] = Field(default_factory=list)
     transfer_notes: list[str] = Field(default_factory=list)
+    # T44.1: the status shown, a key of the shared list of names (see ``_chip``).
+    status: str = "wanted"
+    # Held with nothing automatic left to try: counted by the admin attention bar.
+    _download_needs_admin: bool = PrivateAttr(default=False)
 
 
 class ReasonView(BaseModel):
@@ -127,10 +216,14 @@ class RequestView(BaseModel):
     work_id: UUID
     work_title: str
     owner_name: str = ""
+    # T43: other approved requests waiting for the same book (administrators only).
+    also_waiting: list[str] = []
     can_open_book: bool = False
     can_decide: bool = False
     can_start_download: bool = False
     can_withdraw: bool = False
+    # T22: owner or administrator may start a search now (POST /requests/{id}/search).
+    can_search_now: bool = False
     approval_status: str = "approved"
     cover_url: str | None = None
     authors: list[str] = Field(default_factory=list)
@@ -261,7 +354,22 @@ def approval_of(reasons) -> str:
 
 
 _LIVE_DOWNLOADS = ("queued", "preflight", "submitting", "uncertain", "downloading", "held")
-RequestStatus = Literal["pending", "downloading", "library", "declined", "withdrawn", "review"]
+RequestStatus = Literal[
+    "pending",
+    "downloading",
+    "library",
+    "declined",
+    "withdrawn",
+    "review",
+    "waiting",
+    "stuck",
+    "attention",
+]
+# T44: the four lines under Needs attention. Every request that
+# needs attention is in exactly one of them, so they always add up to its number.
+ATTENTION_LINES = ("pending", "waiting", "stuck", "review")
+# Lines and lists only an administrator has; the card decides which line it is in.
+ADMIN_LISTS = {"review", "waiting", "stuck", "attention"}
 
 
 def _active_reasons(*extra):
@@ -366,8 +474,25 @@ def _attempt_exists(*extra, wanted_target: bool = False):
 
 def _selection_review():
     """Latest held selection for an unfulfilled slot belongs in Requests → Review."""
+    from app.domain.waiting_release import NO_RELEASES
+
+    # A search that found nothing waits; it is not review.
+    found_nothing = and_(
+        Operation.status == "held",
+        func.coalesce(Operation.payload["command"]["result_id"].astext, "") == "",
+        func.jsonb_array_length(func.coalesce(Operation.payload["decisions"], cast("[]", JSONB)))
+        == 0,
+        Operation.message.startswith(NO_RELEASES),
+    )
+    # T22 (2026-12-18): releases found but none qualified also waits; the hourly
+    # re-search tries again and the card says why. It is not counted under Review.
+    none_qualified = and_(
+        Operation.status == "held",
+        func.coalesce(Operation.payload["command"]["result_id"].astext, "") == "",
+        Operation.message.startswith(NONE_QUALIFIED),
+    )
     latest = (
-        select(Operation.status)
+        select(case((or_(found_nothing, none_qualified), "waiting"), else_=Operation.status))
         .where(
             Operation.kind == "acquisition.auto-select",
             Operation.owner_id == AcquisitionIntent.owner_id,
@@ -460,9 +585,59 @@ def _status_filters(status: RequestStatus):
                 _committed_selection(),
             )
         ]
-    return [
-        or_(_attempt_exists(_review_clause()), _selection_review(), _partial_collection_review())
-    ]
+    # The three lines share one candidate set, so no card can fall between them.
+    candidates = _attention_candidates(waiting=True)
+    if status == "attention":
+        # A union, not one more OR: the two halves are planned, and stay fast, on their own.
+        found = union(
+            select(AcquisitionIntent.id).where(candidates),
+            select(AcquisitionIntent.id).where(*_status_filters("pending")),
+        ).subquery()
+        return [AcquisitionIntent.id.in_(select(found.c.id))]
+    return [candidates]
+
+
+def _review_candidates():
+    return or_(_attempt_exists(_review_clause()), _selection_review(), _partial_collection_review())
+
+
+def _attention_candidates(*, waiting=False):
+    """Requests that may need an administrator; the card decides (see _matches_card).
+
+    A held download, or an "uncertain" one that nothing will check again, plus everything
+    in Review. An "uncertain" download with a running or scheduled check is still being
+    handled automatically, so it is left out. With ``waiting`` (T25-6, the Needs attention
+    filter), also approved requests still wanted or paused: held imports, requests waiting
+    with no qualifying release and paused ones; the admin bar's count leaves those out.
+    """
+    stuck = and_(
+        DownloadAttempt.state == "uncertain",
+        DownloadAttempt.next_check_at.is_(None),
+        or_(DownloadAttempt.lease_until.is_(None), DownloadAttempt.lease_until <= func.now()),
+    )
+    return and_(
+        exists(_active_reasons(AcquisitionReason.approval_status != "declined")),
+        or_(
+            _attempt_exists(DownloadAttempt.state == "held"),
+            _attempt_exists(stuck),
+            _review_candidates(),
+            *(
+                [
+                    and_(
+                        exists(_active_reasons(AcquisitionReason.approval_status == "approved")),
+                        exists(
+                            select(AcquisitionTarget.id).where(
+                                AcquisitionTarget.intent_id == AcquisitionIntent.id,
+                                AcquisitionTarget.state.in_(["wanted", "paused"]),
+                            )
+                        ),
+                    )
+                ]
+                if waiting
+                else []
+            ),
+        ),
+    )
 
 
 def _committed_selection():
@@ -534,55 +709,110 @@ def _title_sort():
 
 
 def _chip(card, target) -> str:
-    """Same order as the request card status label."""
+    """The one status of a target: a key of the shared list of names (status_names.json).
+
+    The card shows it (``TargetView.status``) and the lists count by it (T44.1)."""
     if not any(reason.active for reason in card.reasons):
         return "withdrawn"
     if card.approval_status == "declined" or target.message == "Request declined":
         return "declined"
-    if card.approval_status == "pending" or target.message == "Waiting for approval":
+    if card.approval_status == "pending" or target.message in PENDING_MESSAGES:
         return "pending"
-    if target.state != "satisfied" and getattr(target, "needs_review", False):
+    # T43: a book verified in the library is in the library,
+    # whatever an older attempt of it still records; it leaves Downloading.
+    if target.state == "satisfied":
+        return "library"
+    if getattr(target, "_download_needs_admin", False):
+        return "stuck"
+    if getattr(target, "needs_review", False):
         return "review"
+    if target.attempt_state in {"queued", "preflight"}:
+        return "queued"
     if target.attempt_state in _LIVE_DOWNLOADS:
         return "downloading"
     if target.state == "awaiting-inventory":
         return "check-inventory"
     if target.state == "paused":
-        return "paused"
-    if target.attempt_state == "complete" and target.state != "satisfied":
+        return "stuck"
+    if target.attempt_state == "complete":
         return "importing"
-    if target.state == "satisfied":
-        return "in-library"
     if target.next_action == "downloads" and target.attempt_state != "cancelled":
         return "downloading"
-    if getattr(target, "selection_status", None) == "held":
-        return "needs-review"
-    if getattr(target, "selection_status", None) == "failed":
-        return "download-not-started"
-    if getattr(target, "selection_status", None) in {
-        "queued",
-        "running",
-        "searching",
-        "waiting",
-        "scheduled",
-    }:
-        return "preparing-download"
-    if target.state == "wanted":
-        return "wanted"
+    selection = getattr(target, "selection_status", None)
+    if selection in _SELECTION_CHIPS:
+        return _SELECTION_CHIPS[selection]
     if target.state == "cancelled":
         return "withdrawn"
-    return target.state
+    return "wanted"
+
+
+_SELECTION_CHIPS = {
+    "waiting": "waiting",
+    "waiting-release": "waiting",
+    "held": "review",
+    "failed": "not-started",
+    "searching": "searching",
+    "scheduled": "request-queued",
+    "queued": "preparing",
+    "running": "preparing",
+}
+# The steps of a download that is under way, all listed under Downloading.
+_DOWNLOADING = {
+    "downloading", "queued", "importing", "preparing", "searching", "request-queued",
+}  # fmt: skip
 
 
 def _matches_card(card, status: str) -> bool:
     chips = [_chip(card, target) for target in card.targets]
-    if status == "review":
-        return "review" in chips or "needs-review" in chips
     if status == "library":
-        return "in-library" in chips
+        return "library" in chips
     if status == "downloading":
-        return any(chip in {"downloading", "importing", "preparing-download"} for chip in chips)
+        # A held transfer stays listed here too: members have no Stuck tab.
+        return any(
+            chip in _DOWNLOADING or (chip == "stuck" and target.attempt_state in _LIVE_DOWNLOADS)
+            for chip, target in zip(chips, card.targets, strict=True)
+        )
+    if status == "attention":
+        return _attention_line(card) is not None
+    if status in ADMIN_LISTS:
+        return _attention_line(card) == status
     return True
+
+
+def _attention_line(card) -> str | None:
+    """The one of the four lines a request is in, or None when it needs nobody.
+
+    Of a request's formats the most pressing one decides, by the chip the card shows."""
+    if card.approval_status == "pending":
+        return "pending"
+    chips = {_chip(card, target) for target in card.targets}
+    held = any(
+        getattr(target, "_download_needs_admin", False) and _chip(card, target) == "stuck"
+        for target in card.targets
+    )
+    if held:
+        return "stuck"
+    return next((line for line in ("review", "waiting", "stuck") if line in chips), None)
+
+
+def _attention_kind(card) -> str | None:
+    """The line of a request, with a paused one told apart from a held download."""
+    line = _attention_line(card)
+    if line != "stuck":
+        return line
+    held = any(getattr(target, "_download_needs_admin", False) for target in card.targets)
+    return "held" if held else "paused"
+
+
+async def _admin_recheck_notes(db, attempt) -> list[str]:
+    """Who rechecked this download on the owner's behalf, newest first."""
+    notes = []
+    for entry in reversed((attempt.receipt or {}).get(ADMIN_RECHECKS, [])):
+        admin = await db.get(User, UUID(entry["by"]))
+        who = f"{admin.display_name} (admin)" if admin else "a former admin"
+        at = datetime.fromisoformat(entry["at"]).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        notes.append(f"Rechecked by {who} · {at}")
+    return notes
 
 
 async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None:
@@ -654,6 +884,9 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
             if automatic.state == "held":
                 target.needs_review = True
                 target.review_message = automatic.message
+                target.hold = _hold_view(
+                    automatic.evidence.get("hold") or hold_reasons.explain(automatic.message)
+                )
             elif automatic.import_run_id and automatic.evidence.get("held_groups"):
                 selected = await db.get(AcquisitionSelection, selection_id)
                 planned = await db.scalar(
@@ -675,6 +908,21 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
                     target.message = target.review_message = (
                         "This book's files need review; other books in the collection were imported"
                     )
+                    held_groups = automatic.evidence["held_groups"]
+                    target.hold = _hold_view(
+                        hold_reasons.with_detail(
+                            hold_reasons.explain(
+                                "This book's files were held while other books in the "
+                                "collection were imported",
+                                code="collection-mapping",
+                            ),
+                            "held: "
+                            + "; ".join(
+                                (item.get("hold") or {}).get("reason") or item["reason"]
+                                for item in held_groups
+                            ),
+                        )
+                    )
                     if user.role == "admin":
                         target.inspection_id = automatic.inspection_id
     target.shared_download = len(members) > 1
@@ -687,7 +935,7 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
         target.repair_message = repair.message
     target.transfer_notes = [
         (
-            "Additional books need attention: " + item.message
+            f"Additional books ({status_name('review')}): " + item.message
             if item.state == "held"
             else "Additional books: " + item.message
         )
@@ -700,8 +948,10 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
             .order_by(AutomaticImportContinuation.created_at, AutomaticImportContinuation.id)
         )
     ]
+    target.transfer_notes += await _admin_recheck_notes(db, attempt)
     owns = attempt.owner_id == user.id
-    target.can_view_download_history = owns
+    # Administrators may view and Recheck another user's held download (#80, D7c).
+    target.can_view_download_history = owns or user.role == "admin"
     if target.state == "satisfied":
         return
     recovering = await db.scalar(
@@ -709,7 +959,7 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
     )
     target.can_cancel = owns and not attempt.external_may_exist and attempt.state != "cancelled"
     target.can_recheck = (
-        owns
+        (owns or admin_may_recheck(user, attempt))
         and not recovering
         and attempt.state != "cancelled"
         and not repair
@@ -717,6 +967,17 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
         and (not attempt.next_check_at or attempt.next_check_at <= now)
     )
     target.can_repair = not recovering and await _can_repair(db, user, attempt, repair, now)
+    # A replacement search or a repair is still handling it; otherwise an admin must act.
+    target._download_needs_admin = (
+        not recovering
+        and not repair
+        and (
+            attempt.state == "held"
+            or attempt.state == "uncertain"
+            and not attempt.next_check_at
+            and (not attempt.lease_until or attempt.lease_until <= now)
+        )
+    )
     if attempt.state != "complete":
         return
     queued = await db.scalar(
@@ -735,8 +996,28 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
             .limit(1)
         )
         if blocked:
+            from app.importing.entry_holds import entry_record
+
             target.import_state = "held"
-            target.review_message = blocked.message
+            if automatic.state == "held" and automatic.evidence.get("hold"):
+                # The automatic import already records this step's structured reason.
+                target.review_message = automatic.message
+            else:
+                record = entry_record(blocked)
+                target.review_message = hold_reasons.message(record)
+                target.hold = _hold_view(record)
+    if user.role == "admin" and attempt.state == "complete" and automatic is not None:
+        target.can_retry_import = automatic.state == "held" or bool(
+            automatic.import_run_id
+            and await db.scalar(
+                select(ImportEntry.id)
+                .where(
+                    ImportEntry.run_id == automatic.import_run_id,
+                    ImportEntry.state == "held",
+                )
+                .limit(1)
+            )
+        )
     if user.role != "admin":
         target.review_message = (
             target.review_message or "An administrator needs to review this download"
@@ -752,7 +1033,7 @@ async def _decorate_target(db, user, intent, target: TargetView, *, row) -> None
     except (HTTPException, AttributeError, KeyError, TypeError, ValueError):
         logger.exception("Skipped review details for attempt %s", attempt.id)
         target.needs_review = True
-        target.review_message = "Review details need attention"
+        target.review_message = "The review details could not be read"
         return
     target.needs_review = True
     target.can_claim = bool(review["can_claim"])
@@ -817,8 +1098,56 @@ def projection_page(matches: list[bool], *, cursor: int, limit: int, budget: int
     return kept, index if index < len(matches) else None
 
 
+async def tab_cards_for(db, user, listing, status, order=None) -> list:
+    """Every card a (possibly searched) filtered listing keeps, by the chip."""
+    cards, offset = [], 0
+    order = order or [AcquisitionIntent.created_at.desc(), AcquisitionIntent.id]
+    # PostgreSQL compiles these many-branched filters for seconds and runs them in
+    # milliseconds; this transaction only runs them.
+    await db.execute(text("SET LOCAL jit = off"))
+    ordered = listing.order_by(*order)
+    while True:
+        rows = (await db.scalars(ordered.offset(offset).limit(50))).all()
+        if not rows:
+            return cards
+        related = await _request_relations(db, rows)
+        for intent in rows:
+            try:
+                card = await view(db, user, intent, related=related[intent.id])
+            except Exception:
+                logger.exception("Skipped request %s while counting", intent.id)
+                continue
+            if _matches_card(card, status):
+                cards.append(card)
+        offset += len(rows)
+
+
+async def _library_total(db, user, listing) -> int:
+    """How many requests the In library list keeps.
+
+    A verified copy is stored on the request and re-evaluated by every sync and every five
+    minutes, so the many finished requests are counted in the database; only those that have
+    a possible copy but are not marked yet are read as cards.
+    """
+    settled = [
+        _stored_satisfied(),
+        exists(_active_reasons(AcquisitionReason.approval_status == "approved")),
+        ~exists(_active_reasons(AcquisitionReason.approval_status == "pending")),
+    ]
+    stored = select(func.count()).select_from(listing.where(*settled).subquery())
+    rest = listing.where(~_stored_satisfied())
+    return (await db.scalar(stored) or 0) + len(await tab_cards_for(db, user, rest, "library"))
+
+
 async def _projected_page(db, user, listing, counted, order, status, offset, limit):
     """Keep a filter page on the chip, and resume later instead of projecting every row."""
+    if status in ADMIN_LISTS:
+        # T44: the few open requests are classified together, so the page, its total and
+        # the menu's number are one result.
+        cards = await tab_cards_for(db, user, listing, status, order)
+        return RequestPage(
+            items=cards[offset : offset + limit], total=len(cards), offset=offset, limit=limit
+        )
     cursor = offset
     kept: list[RequestView] = []
     exhausted = False
@@ -858,7 +1187,14 @@ async def _projected_page(db, user, listing, counted, order, status, offset, lim
         break
     next_offset = None if exhausted or cursor <= offset else cursor
     exact = exhausted and offset == 0
-    total = len(kept) if exact else await db.scalar(counted) or 0
+    # T43: the list's total is its tab's count (the same cards), never an estimate.
+    total = (
+        len(kept)
+        if exact
+        else await _library_total(db, user, listing)
+        if status == "library"
+        else len(await tab_cards_for(db, user, listing, status))
+    )
     return RequestPage(
         items=kept,
         total=total,
@@ -884,6 +1220,11 @@ async def _request_relations(db, intents):
         select(AcquisitionTarget).where(AcquisitionTarget.intent_id.in_(related))
     ):
         related[target.intent_id][1][target.slot] = target
+    from app.domain.wanted_research import last_searched
+
+    # Display only, for this page: when each request was last searched (T19-2).
+    db.info[SEARCH_DATES] = (set(related), await last_searched(db, list(related)))
+    db.info.pop(OPEN_REQUESTS, None)
     return related
 
 
@@ -899,17 +1240,16 @@ async def view(db, user, intent, *, related=None):
     approval = approval_of(reasons)
     owner = await db.get(User, intent.owner_id)
     can_dispatch = has(user, MANAGE_REQUESTS) and auto_approves(user, spec)
-    download_followup = (
-        can_dispatch
-        and approval == "approved"
-        and not (owner and auto_approves(owner, spec))
-        and not await approval_download_started(db, intent.work_id)
-    )
-    can_start_download = (can_dispatch and approval == "pending") or download_followup
+    # D8 option 2: an approved request downloads as its owner; nobody starts it by hand.
+    can_start_download = can_dispatch and approval == "pending"
     descriptions = []
     work_title = "Unavailable book"
     work = None
     can_open_book = False
+    searching_now = False  # a search for this request is running (T22: no Search now)
+    # T23 (C2): slots with a release chosen or a download in progress or in review
+    # are not waiting; Search now is never offered for them, whoever views the request.
+    selected_slots: set[str] = set()
     try:
         if user.role == "viewer":
             raise HTTPException(403, "Read-only account")
@@ -941,23 +1281,27 @@ async def view(db, user, intent, *, related=None):
         for target in targets:
             if not active:
                 if pending:
-                    target.state, target.message = "paused", "Waiting for approval"
+                    target.state, target.message = "paused", PENDING_MESSAGE
                 elif declined:
                     target.state, target.message = "cancelled", "Request declined"
                 else:
                     target.state, target.message = "cancelled", "No active request reasons"
-            elif target.state == "wanted" and not (
-                intent.owner_id == user.id and auto_approves(user, spec)
-            ):
-                target.next_action = "none"
-                target.message = (
-                    "Approved. Start the download from this review."
-                    if download_followup
-                    else "Approved. An account that can download will add it to the library."
-                )
             elif target.state == "wanted":
-                target.next_action = "search"
-                target.message = "Saved to wanted; choose a source release to continue"
+                # D8 option 2 and item 2 (2026-12-14): every wanted request is
+                # searched for and downloaded as its owner; only an administrator chooses
+                # a release by hand, as the review fallback.
+                if user.role == "admin" and intent.owner_id == user.id:
+                    # The administrator keeps the Release action as the review fallback,
+                    # but the text never asks anyone to pick a release (T19-2).
+                    target.next_action = "search"
+                    target.message = "Wanted; it is searched for and downloaded automatically."
+                else:
+                    target.next_action = "none"
+                    target.message = (
+                        "Wanted; it is searched for and downloaded automatically."
+                        if owner and auto_approves(owner, spec)
+                        else "Approved; it is searched for and downloaded automatically."
+                    )
                 selection = await db.scalar(
                     select(AcquisitionSelection)
                     .join(
@@ -971,16 +1315,21 @@ async def view(db, user, intent, *, related=None):
                     )
                 )
                 if selection:
+                    selected_slots.add(target.slot)
                     target.next_action = "none"
+                    from app.domain.acquisition import committed_message
+
                     target.message = (
-                        "Acquisition pending; check download activity"
+                        await committed_message(db, selection_id=selection.id)
                         if selection.state == "committed"
                         else "Release selected; download has not started"
                     )
                     if selection.owner_id == user.id:
                         target.source_artifact_id = selection.artifact_id
                         target.next_action = (
-                            "downloads" if selection.state == "committed" else "selected-release"
+                            "downloads"
+                            if selection.state == "committed" or user.role != "admin"
+                            else "selected-release"
                         )
                 else:
                     quick = await db.scalar(
@@ -995,6 +1344,11 @@ async def view(db, user, intent, *, related=None):
                     )
                     if quick and quick.status in {"queued", "running", "held"}:
                         target.message = quick.message
+                    if quick and quick.status in {"queued", "running"}:
+                        searching_now = True
+                    if quick and quick.status == "held" and quick.payload.get("covered"):
+                        # T44: another request for this book is searching or downloading it.
+                        target.selection_status = "waiting"
                     selected = await db.scalar(
                         select(Operation)
                         .where(
@@ -1007,18 +1361,78 @@ async def view(db, user, intent, *, related=None):
                         .limit(1)
                     )
                     if selected and (not quick or selected.created_at >= quick.created_at):
+                        from app.domain import waiting_release
                         from app.domain.release_download_status import selection_feedback
 
                         target.selection_status = selected.status
                         target.message = selection_feedback(selected)[0]
+                        if waiting_release.found_nothing(selected):
+                            (
+                                target.selection_status,
+                                target.message,
+                            ) = await waiting_release.waiting_view(
+                                db,
+                                intent.work_id,
+                                target.slot,
+                                selected,
+                                await last_search(db, intent.id),
+                                admin=user.role == "admin",
+                            )
+                            target.details = await waiting_release.waiting_details(
+                                db,
+                                intent.work_id,
+                                target.slot,
+                                selected,
+                                await last_search(db, intent.id),
+                                admin=user.role == "admin",
+                            )
                         if selected.status in {"queued", "running"}:
                             target.next_action = "none"
+                    latest = (
+                        selected
+                        if selected and (not quick or selected.created_at >= quick.created_at)
+                        else quick
+                    )
+                    if latest is not None and (target.message or "").startswith(NONE_QUALIFIED):
+                        # T21-1 (D8) and T22 (2026-12-18): no release names and no pick;
+                        # every viewer sees why it waits in plain words, and when it is
+                        # searched again. Administrators see each release on the book page.
+                        from app.domain import waiting_release
+
+                        (
+                            target.selection_status,
+                            target.message,
+                        ) = await waiting_release.waiting_view(
+                            db,
+                            intent.work_id,
+                            target.slot,
+                            latest,
+                            await last_search(db, intent.id),
+                            admin=user.role == "admin",
+                        )
+                        target.details = await waiting_release.waiting_details(
+                            db,
+                            intent.work_id,
+                            target.slot,
+                            latest,
+                            await last_search(db, intent.id),
+                            admin=user.role == "admin",
+                        )
+                        # T23-2 (2026-12-19): D8 stays; administrators may choose.
+                        target.can_choose_release = user.role == "admin" and latest is selected
+                    if target.message.endswith("searched for and downloaded automatically."):
+                        # T19-2: nothing more specific to say; give the search dates.
+                        target.message += " " + await search_dates(db, intent.id)
             else:
                 target.next_action = "book"
         if owner and owner.id != user.id:
             for target in targets:
                 if target.message == "Already available in your library":
-                    target.message = "Already in the requester's library"
+                    target.message = (
+                        f"{status_name('library')}: this account already has it"
+                        if user.id == intent.owner_id
+                        else "Already in the requester's library"
+                    )
     except HTTPException:
         can_open_book = False
         targets = [
@@ -1030,10 +1444,14 @@ async def view(db, user, intent, *, related=None):
         if saved and saved.quota_waiting and target.state != "satisfied":
             target.state, target.message, target.next_action = "paused", saved.message, "none"
         await _decorate_target(db, user, intent, target, row=saved)
+        # T25-5: after the decoration, which sets the held import's hold and inspection
+        # (the link was missing because the hold did not exist yet here).
+        file_review_for(target, user)
+        member_view(target, user)
     from app.domain.request_presentation import series_cover, series_progress
 
     for target in targets:
-        await series_progress(db, intent, reasons, target)
+        await series_progress(db, intent, reasons, target, admin=user.role == "admin")
     work_id = intent.work_id
     cover_url = None
     authors: list[str] = []
@@ -1047,8 +1465,25 @@ async def view(db, user, intent, *, related=None):
         if can_open_book:
             cover_url = await series_cover(db, intent.owner_id, work)
             authors = [author for author in (work.authors or []) if isinstance(author, str)]
-    return RequestView(
+    also_waiting = []
+    if user.role == "admin" and any(target.state == "wanted" for target in targets):
+        from app.domain.duplicate_books import twins_among
+        from app.domain.wanted_research import open_requests
+
+        # Display only: the open requests are read once for a page of cards.
+        shared = db.info.get(OPEN_REQUESTS) if related is not None else None
+        if shared is None:
+            shared = await open_requests(db)
+            if related is not None:
+                db.info[OPEN_REQUESTS] = shared
+        for twin in await twins_among(db, intent, shared):
+            twin_owner = await db.get(User, twin.owner_id)
+            also_waiting.append(
+                f"{twin_owner.display_name if twin_owner else 'Someone'} ({str(twin.id)[:8]})"
+            )
+    card = RequestView(
         id=intent.id,
+        also_waiting=also_waiting,
         work_id=work_id,
         work_title=work_title,
         owner_name=owner.display_name if owner else "",
@@ -1057,6 +1492,20 @@ async def view(db, user, intent, *, related=None):
         can_start_download=can_start_download,
         can_withdraw=intent.owner_id == user.id
         and any(target.state != "satisfied" for target in targets),
+        # The endpoint rechecks everything and says why when it refuses.
+        can_search_now=(intent.owner_id == user.id or user.role == "admin")
+        and not searching_now
+        and approval == "approved"
+        and active
+        and any(
+            target.state == "wanted"
+            and target.slot not in selected_slots
+            and not target.needs_review
+            and not target.attempt_id
+            and target.next_action not in {"downloads", "selected-release"}
+            and target.selection_status not in {"queued", "running"}
+            for target in targets
+        ),
         approval_status=approval,
         cover_url=cover_url,
         authors=authors,
@@ -1084,6 +1533,9 @@ async def view(db, user, intent, *, related=None):
             for reason in reasons
         ],
     )
+    for target in card.targets:
+        target.status = _chip(card, target)
+    return card
 
 
 async def _reason_label(db, user, intent, owner, reason) -> str:
@@ -1249,48 +1701,107 @@ async def create(
 class RequestCounts(BaseModel):
     pending: int = 0
     downloading: int = 0
+    # T44: the administrator's menu. ``attention`` is the sum of
+    # pending, waiting, stuck and review; the others are numbers of their own.
+    waiting: int = 0
+    stuck: int = 0
     review: int = 0
+    attention: int = 0
+    library: int = 0
+    declined: int = 0
+    withdrawn: int = 0
+    # T44.1: the Active tab, every request with an active reason.
+    all: int = 0
+    # A member's sidebar number: the count of the tab its link opens (``sidebar_status``).
     active: int = 0
+    sidebar_status: str = "downloading"
+
+
+PROJECTED = {"library", "downloading", *ADMIN_LISTS}
+
+
+def _tab_listing(user, status):
+    """The exact statement ``GET /api/requests?status=…`` lists (no search, no paging)."""
+    where = []
+    if not has(user, MANAGE_REQUESTS):
+        where.append(AcquisitionIntent.owner_id == user.id)
+    where.extend(_status_filters(status))
+    return select(AcquisitionIntent).where(*where)
+
+
+async def tab_cards(db, user, status) -> list:
+    """T43: every card of a tab, by the list's own filter and chip
+    (the count and the list come from this one path)."""
+    return await tab_cards_for(db, user, _tab_listing(user, status), status)
+
+
+async def tab_total(db, user, status) -> int:
+    if status == "all":
+        listing = select(AcquisitionIntent.id).where(exists(_active_reasons()))
+        if not has(user, MANAGE_REQUESTS):
+            listing = listing.where(AcquisitionIntent.owner_id == user.id)
+        return await db.scalar(select(func.count()).select_from(listing.subquery())) or 0
+    if status not in PROJECTED:
+        counted = select(func.count()).select_from(_tab_listing(user, status).subquery())
+        return await db.scalar(counted) or 0
+    if status == "library":
+        return await _library_total(db, user, _tab_listing(user, status))
+    return len(await tab_cards(db, user, status))
+
+
+async def attention_lines(db, user) -> dict[str, int]:
+    """The number of each Needs attention line, from one reading of that list."""
+    lines = dict.fromkeys(ATTENTION_LINES, 0)
+    for card in await tab_cards(db, user, "attention"):
+        lines[_attention_line(card)] += 1
+    return lines
 
 
 @router.get("/counts", response_model=RequestCounts)
 async def request_counts(user: CurrentUser, db: Database):
-    # Count requests once, independently of pagination, without projecting every card.
-    pending = exists(_active_reasons(AcquisitionReason.approval_status == "pending"))
-    partial = _partial_collection_review()
-    review = or_(_attempt_exists(_review_clause()), _selection_review(), partial)
-    downloading = and_(
-        ~pending,
-        ~partial,
-        or_(
-            _attempt_exists(DownloadAttempt.state.in_(_LIVE_DOWNLOADS)),
-            _attempt_exists(
-                DownloadAttempt.state == "complete", ~_review_clause(), wanted_target=True
-            ),
-        ),
-    )
-    unfinished = exists(
-        select(AcquisitionTarget.id).where(
-            AcquisitionTarget.intent_id == AcquisitionIntent.id,
-            AcquisitionTarget.state.in_(["wanted", "paused", "awaiting-inventory"]),
-        )
-    )
-    statement = (
-        select(
-            func.count().filter(pending),
-            func.count().filter(downloading),
-            func.count().filter(review),
-            func.count().filter(or_(pending, downloading, review, unfinished)),
-        )
-        .select_from(AcquisitionIntent)
-        .where(exists(_active_reasons(AcquisitionReason.approval_status != "declined")))
-    )
-    if not has(user, MANAGE_REQUESTS):
-        statement = statement.where(AcquisitionIntent.owner_id == user.id)
-    counts = (await db.execute(statement)).one()
-    return RequestCounts(
-        **dict(zip(("pending", "downloading", "review", "active"), counts, strict=True))
-    )
+    """Each number is the total of the list its tab opens (T43)."""
+    counts = RequestCounts(downloading=await tab_total(db, user, "downloading"))
+    if user.role == "admin":
+        lines = await attention_lines(db, user)
+        for name, number in lines.items():
+            setattr(counts, name, number)
+        counts.attention = sum(lines.values())
+        for name in ("all", "library", "declined", "withdrawn"):
+            setattr(counts, name, await tab_total(db, user, name))
+        counts.sidebar_status = "attention"
+    else:
+        counts.pending = await tab_total(db, user, "pending")
+        # Approvers see what waits for them; members see their downloads.
+        counts.sidebar_status = "pending" if has(user, MANAGE_REQUESTS) else "downloading"
+    counts.active = getattr(counts, counts.sidebar_status)
+    return counts
+
+
+class AttentionCounts(BaseModel):
+    held_downloads: int = 0
+    review: int = 0
+    waiting: int = 0
+    paused: int = 0
+    total: int = 0
+    complete: bool = True
+
+
+@router.get("/attention", response_model=AttentionCounts)
+async def request_attention(user: CurrentUser, db: Database):
+    """Admin bar: the Needs attention list's own cards, by kind. ``total`` stays held
+    downloads + review (T25-6: waiting requests do not raise the bar); the Needs attention
+    tab shows the whole list's count from /counts."""
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators see requests that need attention")
+    counts = AttentionCounts()
+    for card in await tab_cards(db, user, "attention"):
+        kind = _attention_kind(card)
+        if kind == "held":
+            counts.held_downloads += 1
+        elif kind in {"review", "waiting", "paused"}:
+            setattr(counts, kind, getattr(counts, kind) + 1)
+    counts.total = counts.held_downloads + counts.review
+    return counts
 
 
 @router.get("", response_model=RequestPage)
@@ -1314,7 +1825,7 @@ async def all_requests(
         raise HTTPException(422, "Choose one request filter")
     if (pending_only or download_ready) and not has(user, MANAGE_REQUESTS):
         raise HTTPException(403, "You cannot review requests")
-    if status == "review" and user.role != "admin":
+    if status in ADMIN_LISTS and user.role != "admin":
         raise HTTPException(403, "You cannot review imports")
     if download_ready:
         modes = _download_modes(user)
@@ -1363,7 +1874,7 @@ async def all_requests(
     if where:
         listing = listing.where(*where)
         counted = counted.where(*where)
-    if status in {"library", "downloading", "review"}:
+    if status in PROJECTED:
         return await _projected_page(db, user, listing, counted, order, status, offset, limit)
     intents = (await db.scalars(listing.order_by(*order).offset(offset).limit(limit))).all()
     total = await db.scalar(counted)
@@ -1374,6 +1885,55 @@ async def all_requests(
         offset=offset,
         limit=limit,
     )
+
+
+class BulkInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["retry", "approve", "choose-next", "reject-release", "remove"]
+    request_ids: list[UUID] = Field(min_length=1, max_length=500)
+
+
+class BulkItem(BaseModel):
+    id: UUID
+    ok: bool
+    message: str
+
+
+class BulkResult(BaseModel):
+    done: int
+    refused: int
+    items: list[BulkItem]
+
+
+@router.post("/bulk", response_model=BulkResult)
+async def bulk(body: BulkInput, admin: Admin, db: Database):
+    """T43: one action on one, several or all selected requests.
+    Each request goes through its single-item path; a refusal never stops the others."""
+    from app.domain import bulk_actions
+
+    items = []
+    for intent_id in dict.fromkeys(body.request_ids):
+        try:
+            async with db.begin_nested():
+                message = await bulk_actions.apply(db, admin, body.action, intent_id, view)
+            items.append(BulkItem(id=intent_id, ok=True, message=message))
+        except HTTPException as error:
+            detail = error.detail if isinstance(error.detail, str) else "Refused"
+            items.append(BulkItem(id=intent_id, ok=False, message=detail))
+    db.add(
+        AuditEvent(
+            actor_id=admin.id,
+            action="acquisition.bulk",
+            detail={
+                "action": body.action,
+                "done": [str(i.id) for i in items if i.ok],
+                "refused": [str(i.id) for i in items if not i.ok],
+            },
+        )
+    )
+    await db.commit()
+    done = sum(item.ok for item in items)
+    return BulkResult(done=done, refused=len(items) - done, items=items)
 
 
 @router.get("/{intent_id}", response_model=RequestView)
@@ -1393,6 +1953,80 @@ class DecisionView(BaseModel):
     request: RequestView
     download_started: bool
     download_message: str | None = None
+
+
+class FoundRelease(BaseModel):
+    result_id: UUID
+    source: str
+    title: str
+    reasons: list[str]
+    can_choose: bool
+
+
+class FoundReleasesView(BaseModel):
+    # ready: choose one; expired: search again first; running: a search is running.
+    state: Literal["ready", "expired", "running", "none"]
+    searched_at: datetime | None = None
+    items: list[FoundRelease]
+
+
+class ChooseReleaseInput(BaseModel):
+    slot: str = Field(pattern="^(ebook|audio|either)$")
+    result_id: UUID
+
+
+class ChooseReleaseView(BaseModel):
+    request: RequestView
+    operation_id: UUID
+    message: str
+
+
+class SearchNowView(BaseModel):
+    request: RequestView
+    operation_id: UUID
+    message: str
+
+
+@router.post("/{intent_id}/search", response_model=SearchNowView, status_code=202)
+async def search_now(intent_id: UUID, user: CurrentUser, db: Database):
+    """T22 (2026-12-18): search a waiting request now, as its owner; owner or
+    administrator. The automatic schedule restarts from this search."""
+    from app.domain import wanted_research
+
+    intent, operation = await wanted_research.search_now(db, user, intent_id)
+    await db.flush()
+    response = SearchNowView(
+        request=await view(db, user, intent),
+        operation_id=operation.id,
+        message="Searching now. The result shows here when the search finishes.",
+    )
+    await db.commit()
+    return response
+
+
+@router.get("/{intent_id}/releases/{slot}", response_model=FoundReleasesView)
+async def found_releases(intent_id: UUID, slot: str, admin: Admin, db: Database):
+    """T23-2: releases the owner's last search found, each with why it was not chosen."""
+    from app.domain import admin_pick
+
+    return FoundReleasesView(**await admin_pick.releases(db, admin, intent_id, slot))
+
+
+@router.post("/{intent_id}/releases", response_model=ChooseReleaseView, status_code=202)
+async def choose_release(intent_id: UUID, body: ChooseReleaseInput, admin: Admin, db: Database):
+    """T23-2: an administrator downloads one found release for the request, as its owner,
+    through the normal selection run and import checks (D8: members never pick)."""
+    from app.domain import admin_pick
+
+    intent, operation = await admin_pick.choose(db, admin, intent_id, body.slot, body.result_id)
+    await db.flush()
+    response = ChooseReleaseView(
+        request=await view(db, admin, intent),
+        operation_id=operation.id,
+        message="Downloading the chosen release for this request. Its progress shows here.",
+    )
+    await db.commit()
+    return response
 
 
 @router.post("/{intent_id}/decision", response_model=DecisionView)

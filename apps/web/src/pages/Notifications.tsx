@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
+import { problemNames, requestNames } from "../statusNames";
 
 type Channel = components["schemas"]["NotificationChannelView"];
 type Input = components["schemas"]["NotificationChannelInput"];
@@ -171,7 +172,7 @@ export default function Notifications({ admin }: { admin: boolean }) {
       <p className="muted">
         Send request updates and review alerts to your preferred service.
         Personal channels only receive your activity; approvers can also receive
-        requests waiting for approval.
+        {requestNames.pending.toLowerCase()} requests.
       </p>
       <Notice
         error={
@@ -363,7 +364,7 @@ export default function Notifications({ admin }: { admin: boolean }) {
               <p>
                 {channel.kind} ·{" "}
                 {channel.installation ? "Installation" : "Personal"} ·{" "}
-                {channel.enabled ? "Enabled" : "Paused"}
+                {channel.enabled ? "Enabled" : problemNames.paused}
               </p>
               {!admin && channel.kind === "apprise" && (
                 <p>

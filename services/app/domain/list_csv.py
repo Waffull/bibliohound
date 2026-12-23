@@ -20,6 +20,7 @@ from app.db.models import (
     Work,
 )
 from app.db.session import session_factory
+from app.domain.duplicate_books import existing_record
 from app.domain.list_subscriptions import catalog_match
 from app.domain.operations import transaction_lock
 from app.domain.release_profiles import normalized
@@ -228,6 +229,8 @@ async def run(operation_id):
             if work is None:
                 # Repeated records with different IDs can resolve to an earlier imported binding.
                 work, _ = await resolve(db, owner, record)
+            if work is None:
+                work = await existing_record(db, owner, record["title"], record["authors"])
             if work is None:
                 work = Work(
                     title=record["title"],

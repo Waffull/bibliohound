@@ -44,6 +44,7 @@ backups/
 !/docs/STORAGE-COMPATIBILITY.md
 !/docs/LIBRARY-FOLDERS.md
 !/docs/METADATA-SOURCES.md
+!/docs/TESTING-METHODOLOGY.md
 
 # Publish only reusable build, catalog, and test tools.
 /scripts/*.py

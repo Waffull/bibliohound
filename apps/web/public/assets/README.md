@@ -1,5 +1,10 @@
-# Dewarr logo
+# BiblioHound logo
 
-`dewarr.png` is the Dewarr app mark, generated with the built-in image generation tool and released under the project's MIT license.
+The BiblioHound mark (a hound with a book) and its icons, released under the project's MIT
+license. Use the files as they are. Colors: navy `#13203B`, amber `#F4A836`, cream `#FFF4DF`.
 
-Prompt: A simple app icon for Dewarr, a self-hosted audiobook and reading-list app. One cream lowercase d formed from a geometric book spine, a rounded bowl, and a page-shaped opening. Warm burnt-orange accent, generous margins, minimal flat design, readable at small sizes, no extra text.
+- `favicon.svg`, `favicon.ico`: browser tab
+- `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`: home-screen icons (`site.webmanifest`)
+- `mark-on-dark.svg`: the hound alone, in the app header, sign-in and first-run pages
+
+The hound with the name (`logo-on-dark`, `logo-on-light`) is in `docs/images/`.

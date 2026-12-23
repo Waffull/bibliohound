@@ -52,8 +52,51 @@ from app.domain.request_scope import language, same_command, sparse_schema
 from app.domain.visibility import visible_library, visible_origin_work, visible_work
 from app.domain.work_graph import acquisition_lock, canonical_map, canonical_work, family_ids
 from app.jobs.queue import enqueue
+from app.status_names import PENDING_MESSAGE
 
 Medium = Literal["ebook", "audio"]
+
+# T19-2: the stored text of a wanted target. Never invites a manual release pick.
+WANTED_MESSAGE = "Wanted; it is searched for and downloaded automatically."
+COMMITTED_MESSAGE = "Acquisition pending; check download activity"
+
+
+async def committed_message(db, selection_id=None, reservation_id=None) -> str:
+    """T38: a request's status matches its real stage after a
+    release was committed: downloading, held at import, importing, or imported."""
+    from app.db.models import AcquisitionSelection, AutomaticImport, DownloadAttempt
+
+    query = select(DownloadAttempt, AutomaticImport).outerjoin(
+        AutomaticImport, AutomaticImport.attempt_id == DownloadAttempt.id
+    )
+    if selection_id is not None:
+        query = query.where(DownloadAttempt.selection_id == selection_id)
+    elif reservation_id is not None:
+        query = query.join(
+            AcquisitionSelection, AcquisitionSelection.id == DownloadAttempt.selection_id
+        ).where(
+            AcquisitionSelection.reservation_id == reservation_id,
+            AcquisitionSelection.state == "committed",
+        )
+    else:
+        return COMMITTED_MESSAGE
+    row = (await db.execute(query.order_by(DownloadAttempt.created_at.desc()).limit(1))).first()
+    if row is None:
+        return "A release was chosen; the download is starting."
+    attempt, automatic = row
+    if attempt.state != "complete":
+        if attempt.state in {"failed", "cancelled"}:
+            return "The download stopped; another release is searched for automatically."
+        return "Downloading; the book is imported when the download finishes."
+    if automatic is None:
+        return "Downloaded; waiting for the import to start."
+    if automatic.state == "held":
+        return "Downloaded, but the import is held until an administrator checks it."
+    if automatic.state == "failed":
+        return "Downloaded, but the import failed; an administrator needs to check it."
+    if (automatic.evidence or {}).get("finished"):
+        return "Downloaded and imported; waiting for the library to show it."
+    return "Downloaded; importing it into the library."
 
 
 def language_accepts(required, observed):
@@ -350,6 +393,11 @@ async def validate_request(db, user, work_id, spec, reason=None, *, check_versio
 
 
 async def inventory_candidates(db, user, work_id):
+    # 0.9.3-test.4: a library copy recorded under another catalog record of the same
+    # book (same title and authors by the variant rules) also counts.
+    from app.domain.same_book import same_book_ids
+
+    same = await same_book_ids(db, work_id)
     mapping = canonical_map()
     coverage = (
         select(func.count(func.distinct(mapping.c.work_id)))
@@ -377,14 +425,17 @@ async def inventory_candidates(db, user, work_id):
             .outerjoin(
                 Version,
                 and_(
-                    LibraryAsset.version_id == Version.id, Version.work_id.in_(family_ids(work_id))
+                    LibraryAsset.version_id == Version.id,
+                    or_(Version.work_id.in_(family_ids(work_id)), Version.work_id.in_(same)),
                 ),
             )
             .join(Library)
             .join(Integration)
             .join(AssetContains)
             .where(
-                AssetContains.work_id.in_(family_ids(work_id)),
+                or_(
+                    AssetContains.work_id.in_(family_ids(work_id)), AssetContains.work_id.in_(same)
+                ),
                 LibraryAsset.id.not_in(
                     select(ReportedDownloadAsset.asset_id).where(
                         ReportedDownloadAsset.owner_id == user.id
@@ -697,7 +748,7 @@ async def evaluate(db, user, intent):
             if not allowed:
                 target.state, target.message = "paused", "Request access needs attention"
             elif pending:
-                target.state, target.message = "paused", "Waiting for approval"
+                target.state, target.message = "paused", PENDING_MESSAGE
                 outcome = next(item for item in outcomes if item["slot"] == slot)
                 if outcome["state"] == "wanted":
                     from app.domain.request_quotas import QuotaExceeded, admit
@@ -758,11 +809,12 @@ async def evaluate(db, user, intent):
                     db, user, intent, target, reservation.requirements["medium"], shared=True
                 )
         target.message = (
-            "Acquisition pending; check download activity"
+            await committed_message(db, reservation_id=reservation.id)
             if reservation.state == "committed"
             else "Release selected; download has not started"
             if reservation.state == "selected"
-            else "Saved to wanted; choose a source release to continue"
+            # T19-2 (D8, item 2): members never pick a release; say what happens instead.
+            else WANTED_MESSAGE
         )
     await release_unused(db, intent.work_id)
     await retire_satisfied(db, intent.work_id)

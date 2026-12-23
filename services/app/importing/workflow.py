@@ -11,6 +11,7 @@ from app.db.session import session_factory
 from app.domain.download_reviews import validate_inspection
 from app.domain.operations import transaction_lock
 from app.importing.filesystem import InspectionError
+from app.importing.hold_reasons import quiet_automatic_inspection
 from app.importing.inspection import inspect_download
 from app.importing.storage import import_sources
 
@@ -39,6 +40,7 @@ async def run_inspection(operation_id: UUID):
         try:
             await validate_inspection(db, row.id)
         except HTTPException as error:
+            await quiet_automatic_inspection(db, row.id, operation.id)
             row.state, operation.status = "failed", "failed"
             row.message = operation.message = str(error.detail)
             return
@@ -49,6 +51,7 @@ async def run_inspection(operation_id: UUID):
             or actor.role != "admin"
             or not source_matches(row, await import_sources(db))
         ):
+            await quiet_automatic_inspection(db, row.id, operation.id)
             row.state, operation.status = "failed", "failed"
             row.message = operation.message = (
                 "Inspection paused: access or download root configuration changed"
@@ -95,6 +98,8 @@ async def run_inspection(operation_id: UUID):
         row.state = "ready" if snapshot is not None else "failed"
         row.run_token = None
         operation = await db.get(Operation, operation_id)
+        if snapshot is None:
+            await quiet_automatic_inspection(db, row.id, operation.id)
         operation.status = "completed" if snapshot is not None else "failed"
         operation.message = message
         from app.importing.automatic import continue_inspection

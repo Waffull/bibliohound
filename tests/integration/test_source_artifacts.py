@@ -228,7 +228,7 @@ async def test_viewer_and_revoked_user_cannot_prepare_an_artifact(
         (await db.get(User, UUID(admin["id"]))).role = "viewer"
     assert (await resolve(client)).status_code == 403 and not artifact_http["calls"]
     async with database() as db, db.begin():
-        (await db.get(User, UUID(admin["id"]))).role = "member"
+        (await db.get(User, UUID(admin["id"]))).role = "admin"
     artifact_http["wait"] = asyncio.Event()
     task = asyncio.create_task(resolve(client))
     await asyncio.wait_for(artifact_http["entered"].wait(), 5)

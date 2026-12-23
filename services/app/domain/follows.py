@@ -10,6 +10,7 @@ from app.db.models import ListAcquisitionBook, ListObservation, ListSubscription
 from app.domain.release_dates import assign_release, release_facts, search_allowed
 from app.domain.work_graph import canonical_work
 from app.security import decrypt_secrets
+from app.status_names import status_name
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ async def wait_for_release(db, user, policy, book, now):
             kind="lists.release-wait",
             idempotency_key=key,
             status="held",
-            message="Waiting for release day",
+            message=status_name("release-day", within=("books",)),
             payload={
                 "book_id": str(book.id),
                 "policy_id": str(policy.id),

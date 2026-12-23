@@ -10,6 +10,7 @@ import BookSourceIcon from "../components/BookSourceIcon";
 import QuickAdd from "../components/QuickAdd";
 import GoodreadsBook from "../components/GoodreadsDiscoveryBook";
 import LibraryFormatBadges from "../components/LibraryFormatBadges";
+import { QUICK_ADD_AUDIOBOOKS } from "../quickAddMedia";
 import { languageName } from "../components/LanguageSelect";
 import {
   BookHero,
@@ -35,6 +36,7 @@ import BookReaderDetails, {
 } from "../components/BookReaderDetails";
 import ListChoice from "./ListChoice";
 import Wanted from "./Wanted";
+import { bookNames, requestNames } from "../statusNames";
 
 type Provider = "hardcover" | "openlibrary" | "audible" | "custom";
 type Action = "catalog" | "request" | "list" | "sources" | "editions";
@@ -103,11 +105,12 @@ function BookPage({
       session.data?.user.role,
       "ebook",
     ) ||
-    canStartDownload(
-      session.data?.user.permissions,
-      session.data?.user.role,
-      "audio",
-    );
+    (QUICK_ADD_AUDIOBOOKS &&
+      canStartDownload(
+        session.data?.user.permissions,
+        session.data?.user.role,
+        "audio",
+      ));
   const heading = useRef<HTMLHeadingElement>(null);
   const actionPanel = useRef<HTMLElement>(null);
   const [localWork, setLocalWork] = useState<Work | null>(null);
@@ -298,10 +301,10 @@ function BookPage({
                   >
                     {work.availability.owned ? (
                       <>
-                        <Check size={16} /> In library
+                        <Check size={16} /> {requestNames.library}
                       </>
                     ) : watching ? (
-                      "Waiting for release"
+                      bookNames["release-day"]
                     ) : (
                       "In your catalog"
                     )}
@@ -331,7 +334,7 @@ function BookPage({
                       canEdit={canEdit}
                       workId={work?.id}
                       idleLabel="Request on release day"
-                      activeLabel="Waiting for release"
+                      activeLabel={bookNames["release-day"]}
                       following={watching}
                       body={{
                         work_id: work?.id,
@@ -365,15 +368,17 @@ function BookPage({
                   {!!community.data?.authors?.length && (
                     <AuthorFollows authors={community.data.authors} />
                   )}
-                  {!unreleased && !recording && (
-                    <button
-                      disabled={save.isPending}
-                      className="source-search-action"
-                      onClick={() => choose("sources")}
-                    >
-                      Search sources
-                    </button>
-                  )}
+                  {session.data?.user.role === "admin" &&
+                    !unreleased &&
+                    !recording && (
+                      <button
+                        disabled={save.isPending}
+                        className="source-search-action"
+                        onClick={() => choose("sources")}
+                      >
+                        Search sources
+                      </button>
+                    )}
                   {!work && !unreleased && !recording && (
                     <button
                       disabled={save.isPending}
@@ -443,8 +448,9 @@ function BookPage({
             )}
             {canEdit && !work && canQuickAdd && !unreleased && !recording && (
               <p className="muted reader-action-note">
-                Quick add downloads using your saved preferences and adds this
-                title to your catalog.
+                {QUICK_ADD_AUDIOBOOKS
+                  ? "Quick add downloads using your saved preferences and adds this title to your catalog."
+                  : "Quick add downloads the ebook using your saved priorities and adds this title to your catalog."}
               </p>
             )}
             {!canEdit && (

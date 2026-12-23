@@ -80,7 +80,7 @@ test("recent library additions show confirmed holdings and recover from shelf fa
   expect(queries.at(-1)?.get("medium")).toBe("audio");
   for (const item of await shelf.locator(".book-card").all())
     await expect(
-      item.getByRole("img", { name: /Audiobook: in library/ }),
+      item.getByRole("img", { name: /Audiobook: In library/ }),
     ).toBeVisible();
   await shelf
     .getByRole("combobox", { name: "Show library additions" })
@@ -89,7 +89,7 @@ test("recent library additions show confirmed holdings and recover from shelf fa
   expect(queries.at(-1)?.get("medium")).toBe("ebook");
   for (const item of await shelf.locator(".book-card").all())
     await expect(
-      item.getByRole("img", { name: /Ebook: in library/ }),
+      item.getByRole("img", { name: /Ebook: In library/ }),
     ).toBeVisible();
   await shelf.screenshot({
     path: testInfo.outputPath("recent-library-desktop.png"),

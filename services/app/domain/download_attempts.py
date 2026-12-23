@@ -1,6 +1,7 @@
 """Durable, one-submission download attempts. Redelivery observes, never re-adds."""
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
@@ -50,10 +51,39 @@ from app.importing.storage import import_sources
 from app.jobs.queue import enqueue
 from app.security import decrypt_secrets
 
+LOG = logging.getLogger(__name__)
+
 LEASE_SECONDS = 240
 NETWORK_SECONDS = 180
 COLLECTION_START_GRACE_SECONDS = 120
 TERMINAL = {"complete", "cancelled"}
+# #80: a download client that is slow or briefly unreachable is checked again with a
+# growing pause (1, 2, 4 ... minutes, at most 30) and only parked after a full day.
+STATUS_FAILURES = "status_check_failures"
+STATUS_RETRY_FIRST = timedelta(minutes=1)
+STATUS_RETRY_MAX = timedelta(minutes=30)
+STATUS_GIVE_UP = timedelta(hours=24)
+# Held before #80 with no further check: these are re-armed once, at most every 6 h.
+LEGACY_UNREACHABLE = (
+    "qBittorrent could not be reached.",
+    "SABnzbd could not be reached.",
+    "NZBGet could not be reached.",
+    "Transmission could not be reached; reconcile uncertain submissions.",
+    "Deluge could not be reached; reconcile uncertain submissions.",
+)
+REARM_EVERY = timedelta(hours=6)
+REARM_BATCH = 20
+# A new transfer can take a moment to appear in the client. Until then BiblioHound re-checks
+# quietly; only a transfer still missing after this window is reported as a problem.
+VISIBLE_WINDOW = timedelta(minutes=10)
+CLIENT_NAMES = {
+    "qbittorrent": "qBittorrent",
+    "sabnzbd": "SABnzbd",
+    "nzbget": "NZBGet",
+    "transmission": "Transmission",
+    "deluge": "Deluge",
+    "slskd": "Soulseek",
+}
 
 
 def hashes(selection):
@@ -115,6 +145,44 @@ async def owned_attempt(db, user, identifier):
     if not row or row.owner_id != user.id:
         raise HTTPException(404, "Download attempt not found")
     return row
+
+
+# Another user's download that an administrator may Recheck (#80, D7c).
+ADMIN_RECHECK_STATES = frozenset({"held", "uncertain"})
+ADMIN_RECHECKS = "admin_rechecks"
+ADMIN_RECHECK_HISTORY = 10
+ADMIN_RECHECK_REFUSED = "Administrators can recheck only held downloads of other users"
+
+
+async def readable_attempt(db, user, identifier):
+    """The owner, or any administrator, may view a download; cancel stays owner-only."""
+    row = await db.get(DownloadAttempt, identifier, populate_existing=True)
+    if not row or (row.owner_id != user.id and user.role != "admin"):
+        raise HTTPException(404, "Download attempt not found")
+    return row
+
+
+def admin_may_recheck(user, row) -> bool:
+    """An administrator rechecks another user's download only while it waits for one."""
+    return user.role == "admin" and row.state in ADMIN_RECHECK_STATES
+
+
+def record_admin_recheck(db, user, attempt, now):
+    """Keep who rechecked someone else's download: audit log plus the request's history."""
+    history = list((attempt.receipt or {}).get(ADMIN_RECHECKS, []))
+    history.append({"by": str(user.id), "at": now.isoformat()})
+    attempt.receipt = {
+        **(attempt.receipt or {}),
+        ADMIN_RECHECKS: history[-ADMIN_RECHECK_HISTORY:],
+    }
+    db.add(
+        AuditEvent(
+            actor_id=user.id,
+            action="acquisition.download.admin-recheck",
+            entity_id=attempt.id,
+            detail={"owner_id": str(attempt.owner_id), "state": attempt.state},
+        )
+    )
 
 
 async def selection_authority(db, selection, *, wanted, configuration=None, dispatch_consent=True):
@@ -263,7 +331,7 @@ async def start(
         raise HTTPException(
             409,
             "Downloads are disabled on this server. Ask an administrator to set "
-            "BOOK_DOWNLOAD_DISPATCH_ENABLED=true and restart Dewarr.",
+            "BOOK_DOWNLOAD_DISPATCH_ENABLED=true and restart BiblioHound.",
         )
     selection = await owned_selection(db, user, selection_id)
     members = [selection] + [
@@ -397,6 +465,103 @@ async def record(db, attempt, state, message, *, poll=False):
         await capacity.release_unsubmitted(db, attempt)
 
 
+# Client failures that are checked again later instead of holding the download (#80).
+TRANSIENT_FAILURES = {FailureKind.TIMEOUT, FailureKind.UNAVAILABLE, FailureKind.RATE_LIMIT}
+
+
+async def status_check_failed(db, attempt, message, checked_state):
+    """Back off after a temporary client failure; park the attempt after a full day (#80)."""
+    now = datetime.now(UTC)
+    ledger = (attempt.receipt or {}).get(STATUS_FAILURES) or {}
+    count = int(ledger.get("count", 0)) + 1
+    since = ledger.get("since") or now.isoformat()
+    attempt.receipt = {
+        **(attempt.receipt or {}),
+        STATUS_FAILURES: {"count": count, "since": since, "last_at": now.isoformat()},
+    }
+    started = datetime.fromisoformat(since)
+    message = message.rstrip(". ") + "."
+    if now - started >= STATUS_GIVE_UP:
+        parked = (
+            f"{message} Automatic checks stopped after failing since "
+            f"{started.astimezone(UTC):%Y-%m-%d %H:%M} UTC. "
+            "The transfer may still be running in the client; "
+            "use Recheck once the client is reachable."
+        )[:300]
+        await notify_parked(db, attempt, parked, since)
+        await record(db, attempt, "held", parked, poll=False)
+        return
+    # Keep a running download "downloading" so a short stall is not reported as held.
+    state = "downloading" if checked_state == "downloading" else "uncertain"
+    await record(db, attempt, state, f"{message} Checking again automatically."[:300])
+    attempt.next_check_at = now + min(STATUS_RETRY_FIRST * 2 ** (count - 1), STATUS_RETRY_MAX)
+
+
+async def notify_parked(db, attempt, message, since):
+    """Exactly one "held" notification per park episode (#80, D7a).
+
+    The database trigger sends one "held" event per attempt when it first becomes held or
+    uncertain. Use it when this park is that first transition; otherwise send our own.
+    """
+    from app.db.models import NotificationEvent
+    from app.notifications.events import record_event
+
+    receipt = attempt.receipt or {}
+    if receipt.get("parked_notified") == since:
+        return  # This park episode was already announced (e.g. a Recheck failed again).
+    attempt.receipt = {**receipt, "parked_notified": since}
+    first = f"download_attempts:{attempt.id}:operation.held"
+    if attempt.state not in {"held", "uncertain"} and not await db.scalar(
+        select(NotificationEvent.id).where(NotificationEvent.key == first)
+    ):
+        return  # The trigger announces this first hold itself.
+    await record_event(
+        db,
+        key=f"download-parked:{attempt.id}:{since}",
+        event_type="operation.held",
+        owner_id=attempt.owner_id,
+        subject_id=attempt.id,
+        title="Download parked",
+        message=message,
+        path="/requests#downloads",
+    )
+
+
+async def rearm_unreachable(db, now=None):
+    """Check again, read-only, the downloads that #80 left held with no next check."""
+    from sqlalchemy import or_
+
+    from app.db.models import DownloadRecovery
+
+    now = now or datetime.now(UTC)
+    rows = await db.scalars(
+        select(DownloadAttempt)
+        .where(
+            DownloadAttempt.state == "held",
+            DownloadAttempt.external_may_exist,
+            DownloadAttempt.next_check_at.is_(None),
+            DownloadAttempt.message.in_(LEGACY_UNREACHABLE),
+            or_(
+                DownloadAttempt.receipt.is_(None),
+                DownloadAttempt.receipt["rearmed_at"].astext.is_(None),
+                DownloadAttempt.receipt["rearmed_at"].astext < (now - REARM_EVERY).isoformat(),
+            ),
+            ~select(DownloadRecovery.id)
+            .where(DownloadRecovery.attempt_id == DownloadAttempt.id)
+            .exists(),
+        )
+        .order_by(DownloadAttempt.created_at, DownloadAttempt.id)
+        .limit(REARM_BATCH)
+        .with_for_update(skip_locked=True)
+    )
+    count = 0
+    for attempt in rows:
+        attempt.receipt = {**(attempt.receipt or {}), "rearmed_at": now.isoformat()}
+        attempt.next_check_at = now
+        count += 1
+    return count
+
+
 async def cancel(db, user, identifier):
     await owned_attempt(db, user, identifier)
     attempt, selection = await locked(db, identifier)
@@ -430,7 +595,11 @@ async def cancel(db, user, identifier):
 
 
 async def recheck(db, user, identifier):
-    current = await owned_attempt(db, user, identifier)
+    current = await readable_attempt(db, user, identifier)
+    on_behalf = current.owner_id != user.id
+    if on_behalf and not admin_may_recheck(user, current):
+        # Completed downloads restart imports on Recheck: that stays with the owner (item 2).
+        raise HTTPException(409, ADMIN_RECHECK_REFUSED)
     if current.state == "complete":
         from app.db.models import AutomaticImport
 
@@ -454,6 +623,11 @@ async def recheck(db, user, identifier):
         attempt.next_check_at and attempt.next_check_at > now
     ):
         raise HTTPException(409, "A download check is running or cooling down")
+    if on_behalf:
+        if not admin_may_recheck(user, attempt):
+            raise HTTPException(409, ADMIN_RECHECK_REFUSED)
+        # The check itself runs under the owner's grants (selection_authority), never the admin's.
+        record_admin_recheck(db, user, attempt, now)
     if attempt.state == "complete":
         from app.domain.download_fulfillment import reconcile_work
         from app.importing.automatic import retry_held
@@ -541,9 +715,55 @@ def transfer_stage(selection, state):
     )
 
 
+async def not_visible(db, attempt, selection):
+    """The submitted transfer is not in the client (yet). Only a lasting absence is a problem."""
+    now = datetime.now(UTC)
+    receipt = attempt.receipt or {}
+    submitted = (
+        datetime.fromisoformat(receipt["submitted_at"])
+        if receipt.get("submitted_at")
+        else attempt.created_at
+    )
+    age = now - submitted
+    if age < VISIBLE_WINDOW:
+        # Keep the current state, so a normal start sends no "held" notification.
+        await record(
+            db,
+            attempt,
+            attempt.state,
+            "Sent to the download client; waiting for it to show the new download",
+            poll=True,
+        )
+        attempt.next_check_at = now + timedelta(seconds=30)
+        return
+    downloader = await db.get(Integration, selection.downloader_id)
+    name = CLIENT_NAMES.get(downloader.kind if downloader else "", "The download client")
+    minutes = int(age.total_seconds() // 60)
+    if age >= STATUS_GIVE_UP:
+        parked = (
+            f"{name} never showed this download, {minutes // 60} hours after it was sent. "
+            "Automatic checks stopped. Check the client, then use Recheck."
+        )
+        await notify_parked(db, attempt, parked, submitted.isoformat())
+        await record(db, attempt, "held", parked, poll=False)
+        return
+    await record(
+        db,
+        attempt,
+        "uncertain",
+        f"{name} never showed this download ({minutes} minutes after it was sent). "
+        "BiblioHound keeps checking; it will not send it again.",
+    )
+    attempt.next_check_at = now + min(
+        max(age - VISIBLE_WINDOW, STATUS_RETRY_FIRST), STATUS_RETRY_MAX
+    )
+
+
 async def finish_observation(db, attempt, selection, state):
     from app.domain import download_recovery
 
+    if STATUS_FAILURES in (attempt.receipt or {}):
+        attempt.receipt = {k: v for k, v in attempt.receipt.items() if k != STATUS_FAILURES}
     policy = download_recovery.policy_for(await download_recovery.configuration(db), selection)
     health, failure = download_recovery.observe(
         attempt.recovery_observation, state, policy, datetime.now(UTC)
@@ -556,19 +776,13 @@ async def finish_observation(db, attempt, selection, state):
     if failure:
         attempt.observation = state.model_dump(mode="json")
         await download_recovery.failed(db, attempt, failure)
-        # A dead/error transfer is no longer an active Dewarr acquisition. Keep
+        # A dead/error transfer is no longer an active BiblioHound acquisition. Keep
         # storage reservations when a stalled transfer is left running.
         if stopped_failure:
             await capacity.release_slot(db, attempt)
         return
     if not state:
-        await record(
-            db,
-            attempt,
-            "uncertain",
-            "Submission is not yet visible; only checking for the existing transfer",
-            poll=True,
-        )
+        await not_visible(db, attempt, selection)
         return
     attempt.observation = state.model_dump(mode="json")
     next_state, message = transfer_stage(selection, state)
@@ -806,10 +1020,23 @@ async def run(identifier):
                 wanted=not attempt.external_may_exist,
                 configuration=repair.configuration if repair else None,
             )
-        except (HTTPException, AdapterError):
-            await record(
-                db, attempt, "held", "Download access, request or saved settings need review"
-            )
+        except (HTTPException, AdapterError) as error:
+            reason = error.detail if isinstance(error, HTTPException) else str(error)
+            reason = reason if isinstance(reason, str) else ""
+            LOG.warning("Download %s: check refused before the client call: %s", attempt.id, reason)
+            if (
+                isinstance(error, AdapterError)
+                and error.kind in TRANSIENT_FAILURES
+                and attempt.external_may_exist
+                and not repair
+            ):
+                # A client outage is the normal back-off/park path (#80): keep the failure
+                # count and the park message, and never announce the same park twice.
+                await status_check_failed(db, attempt, reason, attempt.state)
+                return
+            # Keep the specific reason: the generic text alone left admins guessing (T-80 C2).
+            summary = "Download access, request or saved settings need review"
+            await record(db, attempt, "held", (f"{summary}: {reason}" if reason else summary)[:300])
             if repair:
                 await finish_repair(db, repair, "held", attempt.message)
             return
@@ -829,8 +1056,13 @@ async def run(identifier):
             downloader.kind,
         )
         already_submitted = attempt.external_may_exist
+        checked_state = attempt.state
         attempt.run_token, attempt.lease_until = token, now + timedelta(seconds=LEASE_SECONDS)
-        attempt.state = "uncertain" if already_submitted else "preflight"
+        # A check of a submitted transfer keeps its state: the lease and run token mark the
+        # check in progress. Writing "uncertain" here sent a "held" notification for every
+        # download and showed "needs review" during each check.
+        if not already_submitted:
+            attempt.state = "preflight"
         tag = attempt_tag(attempt)
         frozen = dict(selection.frozen)
     # Detached selection contains only frozen metadata; no DB connection over I/O.
@@ -883,7 +1115,11 @@ async def run(identifier):
                 if states:
                     raise AdapterError(
                         FailureKind.UNCERTAIN,
-                        "An existing transfer conflicts with this new attempt; it was not adopted",
+                        # T34: stage, reason, what to do.
+                        "Download not started: the download client already has this release "
+                        "from an earlier download, so BiblioHound did not add it again. If the "
+                        "book is already in your library, cancel this request; otherwise remove "
+                        "the old transfer in the download client and search again.",
                     )
                 storage = await capacity.observe_download(frozen)
                 async with session_factory()() as db, db.begin():
@@ -905,6 +1141,10 @@ async def run(identifier):
                     await capacity.submitted(db, attempt)
                     # This sticky marker commits before any mutating request.
                     attempt.external_may_exist, attempt.state = True, "submitting"
+                    attempt.receipt = {
+                        **(attempt.receipt or {}),
+                        "submitted_at": datetime.now(UTC).isoformat(),
+                    }
                     attempt.message = (
                         "Submission recorded; uncertain outcomes will only be reconciled"
                     )
@@ -920,7 +1160,10 @@ async def run(identifier):
                     attempt, _ = await locked(db, identifier)
                     if attempt.run_token != token:
                         return
-                    attempt.receipt = receipt.model_dump(mode="json")
+                    attempt.receipt = {
+                        **(attempt.receipt or {}),
+                        **receipt.model_dump(mode="json"),
+                    }
                 states = await find(client, selection, tag)
             if kind == "sabnzbd":
                 observed = await verify_sab(
@@ -1020,13 +1263,7 @@ async def run(identifier):
             if attempt.run_token != token:
                 return
             transient = isinstance(error, (TimeoutError, capacity.CapacityWait)) or (
-                isinstance(error, AdapterError)
-                and error.kind
-                in {
-                    FailureKind.TIMEOUT,
-                    FailureKind.UNAVAILABLE,
-                    FailureKind.RATE_LIMIT,
-                }
+                isinstance(error, AdapterError) and error.kind in TRANSIENT_FAILURES
             )
             # A refused Soulseek enqueue did not keep a batch, so the slot can be freed.
             if (
@@ -1047,14 +1284,76 @@ async def run(identifier):
                 else "Download access, request or saved settings changed"
             )
             attempt.recovery_observation = None
-            await record(
-                db,
-                attempt,
-                "uncertain" if unknown else "queued" if transient else "held",
-                message[:300],
-                poll=transient or unknown,
-            )
+            if (
+                transient
+                and attempt.external_may_exist
+                and not isinstance(error, capacity.CapacityWait)
+            ):
+                await status_check_failed(db, attempt, message, checked_state)
+            else:
+                await record(
+                    db,
+                    attempt,
+                    "uncertain" if unknown else "queued" if transient else "held",
+                    message[:300],
+                    poll=transient or unknown,
+                )
             if repair_id and not transient:
                 repair = await db.get(DownloadRepair, repair_id)
                 if repair and repair.state == "pending":
                     await finish_repair(db, repair, "held", message[:300])
+
+
+async def admin_retry_import(db, admin, identifier) -> dict:
+    """T41: an administrator retries a held import from the
+    request's page. Imports held for the library route follow the route verified now (the
+    administrator's action renews their approval); other held import steps are retried as
+    with the import page's retry; an import held before it started is rechecked. Audited."""
+    from app.db.models import AutomaticImport, ImportEntry
+    from app.importing import entry_holds, route_holds
+    from app.importing.automatic import retry_held
+
+    if get_settings().recovery_mode:
+        raise HTTPException(409, "Imports are paused for recovery")
+    attempt = await db.get(DownloadAttempt, identifier)
+    if not attempt or attempt.state != "complete":
+        raise HTTPException(409, "Only a completed download's import can be retried")
+    row = await db.scalar(select(AutomaticImport).where(AutomaticImport.attempt_id == attempt.id))
+    if not row:
+        raise HTTPException(409, "This download has no import to retry")
+    await transaction_lock(db, f"automatic-import:{row.id}")
+    await db.refresh(row)
+    released = problems = 0
+    if row.import_run_id:
+        released = await route_holds.release(db, run_id=row.import_run_id, actor_id=admin.id)
+        for entry in await db.scalars(
+            select(ImportEntry)
+            .where(ImportEntry.run_id == row.import_run_id, ImportEntry.state == "held")
+            .order_by(ImportEntry.id)
+            .with_for_update()
+        ):
+            if await entry_holds.requeue(db, entry, "Import retried by an administrator"):
+                problems += 1
+            else:
+                released += 1
+        await entry_holds.after_entry_retry(db, row.import_run_id)
+    elif row.state == "held":
+        await retry_held(db, attempt)
+        released = 1
+    db.add(
+        AuditEvent(
+            actor_id=admin.id,
+            action="acquisition.import.admin-retry",
+            entity_id=attempt.id,
+            detail={
+                "automatic_import_id": str(row.id),
+                "retried": released,
+                "not_retried": problems,
+            },
+        )  # fmt: skip
+    )
+    if not released:
+        raise HTTPException(
+            409, "Nothing could be retried; the import's details say what must change first"
+        )
+    return {"retried": released, "not_retried": problems}

@@ -46,7 +46,9 @@ async def test_covers_require_library_access_and_keep_credentials_server_side(
     assert "private-token" not in response.text
     member = await login_member(client)
     calls.clear()
-    assert (await client.get(url)).status_code == 404
+    # Item 13: no visible artwork is "no cover" (204), never a 404; nothing is fetched or shown.
+    hidden = await client.get(url)
+    assert hidden.status_code == 204 and not hidden.content
     assert not calls
     async with database() as db:
         db.add(LibraryGrant(user_id=UUID(str(member)), library_id=library_id))
@@ -57,7 +59,7 @@ async def test_covers_require_library_access_and_keep_credentials_server_side(
         await db.execute(delete(LibraryGrant))
     assert (
         await client.get(url, headers={"If-None-Match": response.headers["etag"]})
-    ).status_code == 404
+    ).status_code == 204
     assert not calls
     async with database() as db, db.begin():
         db.add(LibraryGrant(user_id=member, library_id=library_id))
@@ -76,6 +78,6 @@ async def test_covers_require_library_access_and_keep_credentials_server_side(
 
     monkeypatch.setattr(library_covers, "fetch_cover", revoked_during_fetch)
     response = await client.get(url)
-    assert response.status_code == 404 and b"revoked image" not in response.content
+    assert response.status_code == 204 and b"revoked image" not in response.content
     await client.post("/api/auth/logout")
     assert (await client.get(url)).status_code == 401

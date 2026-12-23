@@ -317,6 +317,21 @@ def collision_key(path):
     return unicodedata.normalize("NFKC", path).casefold()
 
 
+def numbered_folder(folder: str, taken, exists=None) -> str:
+    """T42: the naming pattern's folder with " (2)", " (3)", …
+    added to its last part when the name is taken; never an internal id.
+
+    ``taken``: collision keys already used; ``exists(candidate)``: True when the folder
+    is already on disk (the library copy beside which a replacement is added)."""
+    parent, _, leaf = folder.rpartition("/")
+    for number in range(2, 100):
+        candidate = (parent + "/" if parent else "") + component(f"{leaf} ({number})", 180)
+        if collision_key(candidate) in taken or (exists and exists(candidate)):
+            continue
+        return candidate
+    raise ValueError("Every numbered name for this folder is taken")
+
+
 def media_folder(folder: str, medium: str, *, shared_library: bool) -> str:
     if not shared_library:
         return folder
@@ -438,17 +453,17 @@ def plan_import(
                 )
             if values["part"] and "part" not in template_tokens(template):
                 # Audiobookshelf and Grimmory keep each folder as its own item. The label
-                # keeps a lone part distinct, and Dewarr groups the parts under one book.
+                # keeps a lone part distinct, and BiblioHound groups the parts under one book.
                 parents, _, leaf = folder.rpartition("/")
                 leaf = component(f"{leaf} ({values['part']})")
                 folder = "/".join(part for part in (parents, leaf) if part)
                 item.warnings.append(
                     f"{group.metadata.part_label}: kept as its own library item until every "
-                    "part is in the library; in Audiobookshelf, Dewarr then combines them "
+                    "part is in the library; in Audiobookshelf, BiblioHound then combines them "
                     "into one book with disc folders"
                     if combine_parts and group.medium == "audio"
                     else f"{group.metadata.part_label}: kept as its own library item, "
-                    "grouped with the other parts in Dewarr"
+                    "grouped with the other parts in BiblioHound"
                 )
             if profile.layout == "nested":
                 parents, _, leaf = folder.rpartition("/")
@@ -462,11 +477,12 @@ def plan_import(
             root = "audiobooks" if group.medium == "audio" else "ebooks"
             key = collision_key(root + "/" + folder)
             if key in used_folders:
-                parts = folder.split("/")
-                parts[-1] = component(parts[-1], 140) + " [" + group.version_id.hex + "]"
-                folder = "/".join(parts)
+                folder = numbered_folder(
+                    folder,
+                    {name[len(root) + 1 :] for name in used_folders if name.startswith(root + "/")},
+                )
                 key = collision_key(root + "/" + folder)
-                item.warnings.append("Added a stable version suffix to avoid a name collision")
+                item.warnings.append("Added a number to the folder name to avoid a name collision")
             if key in used_folders or len(folder.encode()) > 1000:
                 raise ValueError("Destination folder collides or exceeds the relative path limit")
             files = []

@@ -1,5 +1,7 @@
 import NavigationContinuity from "./components/NavigationContinuity";
 import ContentSkeleton from "./components/ContentSkeleton";
+import AttentionBar from "./components/AttentionBar";
+import AdminMenuGroups from "./components/AdminMenuGroups";
 import ConnectionHealth from "./components/ConnectionHealth";
 import { ApplicationRelease } from "./components/ApplicationRelease";
 import { useRefreshReadingLists } from "./hooks/useRefreshReadingLists";
@@ -14,7 +16,6 @@ import {
   ListPlus,
   RefreshCw,
   ChevronDown,
-  ListChecks,
   LogOut,
   Search,
   Settings,
@@ -30,6 +31,7 @@ import {
 import { api, ApiError, result, setCsrf } from "./api/client";
 import type { Auth } from "./api/client";
 import { Loading, Notice } from "./components";
+import { requestNames } from "./statusNames";
 import { useRequestCounts } from "./hooks/useRequestCounts";
 import { useLibraryReviewCount } from "./hooks/useLibraryReviewCount";
 import { canManageOwnRequests } from "./permissions";
@@ -179,8 +181,8 @@ function SignIn({ onSuccess }: { onSuccess: (auth: Auth) => void }) {
     <main className="auth-page">
       <div className="auth-intro">
         <div className="brand">
-          <img src="/assets/dewarr.png" width="32" height="32" alt="" />
-          <span>Dewarr</span>
+          <img src="/assets/mark-on-dark.svg" width="32" height="32" alt="" />
+          <span>BiblioHound</span>
         </div>
         <h1>
           Your next chapter
@@ -391,10 +393,14 @@ function Shell({ auth }: { auth: Auth }) {
   }, [location.pathname, location.search]);
   const permissions = auth.user.permissions ?? [];
   const requestCounts = useRequestCounts().data;
+  // T43: the sidebar number is the count of the tab its link opens.
   const waiting = requestCounts?.active ?? 0;
+  const sidebarTab = requestCounts?.sidebar_status ?? "downloading";
+  const sidebarWords =
+    requestNames[sidebarTab === "pending" ? "pending" : "downloading"];
   const admin = auth.user.role === "admin";
   const canEdit = auth.user.role !== "viewer";
-  const reviewing = useLibraryReviewCount(admin).data?.total ?? 0;
+  const reviewing = useLibraryReviewCount(admin).data;
   const logout = useMutation({
     mutationFn: async () => result(await api.POST("/api/auth/logout")),
     onSuccess: () => {
@@ -438,8 +444,8 @@ function Shell({ auth }: { auth: Auth }) {
           {mobileMenu ? "Close menu" : "Menu"}
         </button>
         <NavLink to="/" className="brand">
-          <img src="/assets/dewarr.png" width="32" height="32" alt="" />
-          <span>Dewarr</span>
+          <img src="/assets/mark-on-dark.svg" width="32" height="32" alt="" />
+          <span>BiblioHound</span>
         </NavLink>
         <button
           className="icon-button mobile-signout"
@@ -472,32 +478,24 @@ function Shell({ auth }: { auth: Auth }) {
             <BookOpen size={19} />
             My Library
           </NavLink>
-          {admin && (
-            <NavLink to="/review">
-              <ListChecks size={19} />
-              Library review
-              {reviewing > 0 && (
+          {admin ? (
+            <AdminMenuGroups counts={requestCounts} review={reviewing} />
+          ) : (
+            <NavLink
+              to={waiting > 0 ? `/requests?status=${sidebarTab}` : "/requests"}
+              aria-label="Requests"
+              title={`${waiting} ${sidebarWords}`}
+            >
+              <Download size={19} />
+              Requests
+              {waiting > 0 && (
                 <span className="nav-count">
-                  {reviewing > 99 ? "99+" : reviewing}
-                  <span className="sr-only"> library items to review</span>
+                  {waiting}
+                  <span className="sr-only"> {sidebarWords}</span>
                 </span>
               )}
             </NavLink>
           )}
-          <NavLink
-            to="/requests"
-            aria-label="Requests"
-            title={`${waiting} active requests`}
-          >
-            <Download size={19} />
-            Requests
-            {waiting > 0 && (
-              <span className="nav-count">
-                {waiting > 99 ? "99+" : waiting}
-                <span className="sr-only"> active requests</span>
-              </span>
-            )}
-          </NavLink>
           <NavLink to="/settings">
             <Settings size={19} />
             Settings
@@ -554,6 +552,7 @@ function Shell({ auth }: { auth: Auth }) {
               )}
           </div>
         </header>
+        <AttentionBar admin={admin} />
         {addingList && (
           <Suspense fallback={<Loading />}>
             <AddDiscoveryList close={() => setAddingList(false)} />
@@ -667,7 +666,8 @@ function Shell({ auth }: { auth: Auth }) {
               <Route
                 path="/sources/artifacts/:id"
                 element={
-                  auth.user.role !== "viewer" ? (
+                  // Choosing a release is for administrators only (2026-12-14).
+                  auth.user.role === "admin" ? (
                     <SourceArtifact />
                   ) : (
                     <Navigate to="/" replace />

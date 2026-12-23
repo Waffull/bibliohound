@@ -643,3 +643,17 @@ async def test_replayed_command_rechecks_account_authority(client, admin, catalo
         with pytest.raises(HTTPException) as error:
             await submit(db, user, catalog["work"], RequestSpec(mode="audio"), RequestReason(), key)
         assert error.value.status_code == 403
+
+
+async def test_same_book_under_another_catalog_record_satisfies_request(client, database, catalog):
+    # 0.9.3-test.4: the library copy is linked to another catalog record for the same book.
+    async with database() as db, db.begin():
+        twin = Work(title="Harbor", authors=["Writer"])
+        other = Work(title="Harbor Lights", authors=["Writer"])
+        db.add_all([twin, other])
+    same = await client.post("/api/requests/preview", json=body({"work": twin.id}, "ebook"))
+    assert same.status_code == 200, same.text
+    target = same.json()["targets"][0]
+    assert target["state"] == "satisfied", target
+    different = await client.post("/api/requests/preview", json=body({"work": other.id}, "ebook"))
+    assert different.json()["targets"][0]["state"] == "wanted"

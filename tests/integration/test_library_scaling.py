@@ -442,6 +442,36 @@ async def test_control_jobs_run_while_each_expensive_work_class_is_busy(database
         await asyncio.gather(worker, return_exceptions=True)
 
 
+async def test_a_pool_that_stops_is_restarted_and_control_jobs_still_run(database, monkeypatch):
+    # #115: procrastinate stops a pool cleanly (no exception) when one of its side tasks
+    # fails, e.g. the control pool's LISTEN reconnect. The pool must come back by itself.
+    queue = get_queue()
+    finished = asyncio.Event()
+    original = queue.run_worker_async
+    stopped = []
+
+    async def stops_once(**options):
+        if options["name"] == "control" and not stopped:
+            stopped.append(options["name"])
+            return None
+        return await original(**options)
+
+    async def control():
+        finished.set()
+
+    monkeypatch.setattr(queue, "run_worker_async", stops_once)
+    monkeypatch.setattr("app.jobs.worker.POOL_RESTART_DELAY", 0, raising=False)
+    probe = queue.task(name="scaling.restarted-control", queue="system")(control)
+    worker = asyncio.create_task(run_pools(queue))
+    try:
+        await probe.defer_async()
+        await asyncio.wait_for(finished.wait(), 5)
+        assert stopped == ["control"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_normalized_identity_lookup_can_use_its_index(database):
     async with database() as db, db.begin():
         work = Work(title="The Harbor (Unabridged)", authors=["Alex Morgan"])

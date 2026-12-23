@@ -20,7 +20,7 @@ function emptyShelfCopy(
   settled: boolean,
   failed: boolean,
 ) {
-  if (failed) return "This list needs attention.";
+  if (failed) return "This list could not be updated.";
   if (provider && settled && count === 0) return "No books on this list.";
   if (provider) return "Books will appear after the first update.";
   return "Add books from their book pages.";

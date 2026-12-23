@@ -214,19 +214,22 @@ function Editor({
               setOverrides(value);
             }}
           />
-          <RouteFields
-            overrides={overrides}
-            inherited={current.inherited}
-            origins={current.inherited_origins}
-            onChange={(value) => {
-              onEdit();
-              setOverrides(value);
-            }}
-          />
+          {admin && (
+            <RouteFields
+              overrides={overrides}
+              inherited={current.inherited}
+              origins={current.inherited_origins}
+              onChange={(value) => {
+                onEdit();
+                setOverrides(value);
+              }}
+            />
+          )}
         </>
       ) : (
         <PreferenceFields
           defaults
+          clientDefaults={admin}
           overrides={overrides}
           inherited={current.inherited}
           origins={current.inherited_origins}

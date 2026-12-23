@@ -47,7 +47,8 @@ async def pack(client, database, admin, catalog, selection_route, series_pack):
     root = selected.json()
     async with database() as db, db.begin():
         user = await db.get(User, UUID(admin["id"]))
-        user.role, user.can_automate = "member", False
+        # Item 2: only an administrator assembles a pack by hand.
+        user.role, user.can_automate = "admin", False
         db.add(LibraryGrant(user_id=user.id, library_id=catalog["library"]))
     return root
 
@@ -344,7 +345,8 @@ async def test_foreign_user_cannot_read_prepare_or_replay_pack(client, database,
             await other.get(f"/api/acquisition/selections/{pack['id']}/pack-preview")
         ).status_code == 404
         response = await accept(other, pack, preview, key="private-pack-command")
-        assert response.status_code == 404, response.text
+        # Item 2: a member is refused before the pack is looked up.
+        assert response.status_code == 403, response.text
 
 
 async def test_root_cancellation_wins_while_batch_waits_for_work_lock(client, database, pack):

@@ -67,14 +67,14 @@
   width: 19%;
 }
 .request-ledger th:nth-child(4) {
-  width: 15%;
+  width: 12%;
 }
 .request-ledger th:nth-child(5),
 .request-ledger th:nth-child(6) {
   width: 8%;
 }
 .request-ledger th:last-child {
-  width: 14%;
+  width: 17%;
 }
 .request-ledger td {
   padding: 12px 10px;
@@ -698,4 +698,13 @@
     min-height: 44px;
     min-width: 44px;
   }
+}
+/* T44: before anything is ticked the actions stay readable; a dashed edge and the hint
+   beside them say that they are not available yet. */
+.request-bulk-bar button:disabled {
+  opacity: 1;
+  color: #c3ccdd;
+  background: transparent;
+  border: 1px dashed #7e8da7;
+  cursor: not-allowed;
 }

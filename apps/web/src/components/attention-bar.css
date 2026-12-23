@@ -1,0 +1,28 @@
+/* Meaning is in the words and the icon; the colour only repeats it. */
+.attention-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 38px;
+  border-bottom: 2px solid var(--warning, #e9b65c);
+  background: #2b2414;
+}
+.attention-bar svg {
+  flex-shrink: 0;
+  color: var(--warning, #e9b65c);
+}
+.attention-bar p {
+  margin: 0;
+  flex: 1;
+}
+.attention-bar-link {
+  flex-shrink: 0;
+  font-weight: 600;
+  text-decoration: underline;
+}
+@media (max-width: 760px) {
+  .attention-bar {
+    flex-wrap: wrap;
+    padding: 12px 18px;
+  }
+}

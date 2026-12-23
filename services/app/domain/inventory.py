@@ -28,10 +28,12 @@ from app.db.models import (
 from app.db.session import session_factory
 from app.domain.catalog_titles import base_title, display_title
 from app.domain.identity import (
+    edition_decision,
     item_part,
     normalized,
     resolve_abs_version,
     resolve_abs_work,
+    update_edition,
     version_changed,
 )
 from app.domain.library_review import review_counts, review_message
@@ -308,7 +310,7 @@ async def apply_item(db, library, item, generation, integration_id, seen, *, kin
             if asset:
                 asset.last_seen_at, asset.seen_generation = now, generation
         return observed_media
-    # Without a readable title or author, Dewarr cannot tell which book this is.
+    # Without a readable title or author, BiblioHound cannot tell which book this is.
     held = bool(IDENTITY_ISSUES.intersection(item.read_issues))
     if kind is None:
         kind = await db.scalar(select(Integration.kind).where(Integration.id == integration_id))
@@ -384,9 +386,29 @@ async def apply_item(db, library, item, generation, integration_id, seen, *, kin
             work = None
         else:
             work = await resolve_abs_work(db, item, link)
-        if not held and not (asset and asset.containment) and version_changed(item, link, medium):
+        # Only a linked item can turn out to be another edition; a dismissed one stays dismissed.
+        changed = work is not None and version_changed(item, link, medium)
+        imported = set()
+        if work is not None and (changed or link.match_status == "needs-review"):
+            # T16-1: the library edited the metadata of a copy BiblioHound imported; while its
+            # files are where BiblioHound put them, the confirmed import says what it is.
+            from app.importing.imported_copies import still_imported
+
+            imported = await still_imported(db, asset, link, item)
+        if work is not None and not imported and not (asset and asset.containment):
+            # T44: one decision, shared with the replay.
+            decision, _ = edition_decision(item, link, work, medium)
+            changed = decision == "review"
+            if decision == "update":
+                await update_edition(db, link, item, medium)
+            if not changed and link.manual_lock and link.match_status == "needs-review":
+                # A locked match with nothing left to review leaves Library review.
+                link.match_status = "manual"
+        if changed and not imported:
             work = None
             link.match_status = "needs-review"
+        elif imported:
+            link.match_status = "matched"
         if not asset:
             asset = LibraryAsset(library_id=library.id, external_id=item.id, medium=medium)
             db.add(asset)
@@ -396,7 +418,11 @@ async def apply_item(db, library, item, generation, integration_id, seen, *, kin
         previous_files = asset.files or []
         observed_files = [file.model_dump() for file in files]
         asset.last_seen_at, asset.seen_generation = now, generation
-        asset.match_status = link.match_status if work else "needs-review"
+        asset.match_status = (
+            link.match_status
+            if work or (link.manual_lock and link.match_status == "no-catalog-match")
+            else "needs-review"
+        )
         asset.full_content = bool(work and getattr(item, f"full_{medium}"))
         asset.state = "missing-suspected" if item.missing or item.invalid else "present"
         asset.missing_since = (asset.missing_since or now) if item.missing or item.invalid else None
@@ -455,6 +481,11 @@ async def apply_item(db, library, item, generation, integration_id, seen, *, kin
             )
         # Assign after awaited queries: autoflush must not persist only the primary
         # before additional verified formats are appended to an ordinary JSON list.
+        if imported:
+            observed_files = [
+                {**file, "import_verified": True} if file.get("path") in imported else file
+                for file in observed_files
+            ]
         asset.files = observed_files
         if asset.containment:
             from app.domain.containment import reconcile

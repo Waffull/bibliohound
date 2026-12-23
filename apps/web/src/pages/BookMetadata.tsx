@@ -14,6 +14,7 @@ import BookMatch from "./BookMatch";
 import { fieldLabel } from "./MetadataSettings";
 import IdentityHistory, { useRefreshIdentity } from "./IdentityHistory";
 import VersionReviews from "./VersionReview";
+import { requestNames } from "../statusNames";
 
 type Edit = components["schemas"]["EditValues"];
 type Field =
@@ -363,7 +364,9 @@ export default function BookMetadata({
                               : "Format unknown"}
                       </strong>
                       {version.owned && (
-                        <span className="status owned">In library</span>
+                        <span className="status owned">
+                          {requestNames.library}
+                        </span>
                       )}
                     </div>
                     <h3>{version.title || work.title}</h3>

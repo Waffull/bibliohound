@@ -78,7 +78,7 @@ test("unreadable ebooks explain the file failure and offer reinspection", async 
   ).toHaveCount(0);
   await page.getByRole("button", { name: "View files" }).click();
   const files = page.getByRole("dialog", { name: "Downloaded files" });
-  await expect(files).toContainText("Needs attention");
+  await expect(files).toContainText("File problem");
   await expect(files).toContainText("Invalid media metadata");
   await expect(files).not.toContainText("Extra file");
   await files.getByRole("button", { name: "Close downloaded files" }).click();

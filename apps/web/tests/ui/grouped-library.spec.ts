@@ -81,10 +81,10 @@ test("one library card shows both formats and uses the mixed-view cover preferen
   await expect(card).toHaveCount(1);
   await expect(card.locator(".cover-portrait")).toBeVisible();
   await expect(
-    card.getByRole("img", { name: "Ebook: in library", exact: true }),
+    card.getByRole("img", { name: "Ebook: In library", exact: true }),
   ).toBeVisible();
   await expect(
-    card.getByRole("img", { name: "Audiobook: in library", exact: true }),
+    card.getByRole("img", { name: "Audiobook: In library", exact: true }),
   ).toBeVisible();
   await expect(card.locator("img")).toHaveAttribute("src", /medium=ebook$/);
   await page

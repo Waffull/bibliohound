@@ -34,8 +34,13 @@ from app.domain.release_monitor import sync_monitor
 from app.domain.release_profiles import ProfileSnapshot
 from app.domain.work_graph import canonical_work
 from app.jobs.queue import enqueue
+from app.status_names import status_name
 
 KIND = "acquisition.quick-add"
+COVERED = (
+    "This book is already being searched for or downloaded for another request; "
+    "the same download fills this one"
+)
 
 
 def _idle_outcome(targets, pending, held):
@@ -60,6 +65,18 @@ async def _search_targets(db, targets):
         if target.state == "wanted" and reservation and reservation.state == "planned":
             pending.append(target)
     return pending, held
+
+
+async def _uncovered(db, intent, pending, held):
+    """T44: leave out what another request for the same book is already filling."""
+    from app.domain.duplicate_books import covered_slots
+
+    covered = await covered_slots(db, intent) if pending else {}
+    for target in [target for target in pending if target.slot in covered]:
+        target.message = COVERED
+        pending.remove(target)
+        held.append(target)
+    return bool(covered)
 
 
 async def begin(db, user, work_id, options, key, *, dispatch=False):
@@ -124,11 +141,13 @@ async def _begin(db, user, work_id, options, key, *, dispatch):
         )
     )
     pending, held = await _search_targets(db, targets)
+    covered = await _uncovered(db, intent, pending, held)
     payload = {
         "command": command,
         "intent_id": str(intent.id),
         "slots": {},
         "expires_at": (datetime.now(UTC) + timedelta(minutes=20)).isoformat(),
+        **({"covered": True} if covered and not pending else {}),
         **({"approval_dispatch": True} if dispatch else {}),
     }
     status, message = _idle_outcome(targets, pending, held)
@@ -142,6 +161,10 @@ async def _begin(db, user, work_id, options, key, *, dispatch):
     )
     db.add(operation)
     await db.flush()
+    if covered and not pending:
+        from app.importing.hold_reasons import quiet_operation
+
+        await quiet_operation(db, operation.id)
     if pending:
         work = await canonical_work(db, intent.work_id)
         day, _, coming = release_facts(work.metadata_fields)
@@ -226,6 +249,84 @@ async def start_search(db, user, operation, intent, pending, held, payload):
     return operation
 
 
+async def research(db, owner, intent, key):
+    """Search again for an existing request; never create or change the request.
+
+    Fork item 4 (D8). Unlike begin(), this never calls acquisition.submit, so a change to
+    the owner's defaults cannot fork a second request: the search uses
+    the request's own saved choices and frozen release policy, as its owner. Returns
+    None when nothing is waiting. Its "held" outcomes notify nobody: the request already
+    shows as waiting or needing attention, and an unattended job repeating the first
+    notification every day would only use up delivery quotas.
+    """
+    from app.domain.permissions import (
+        approval_dispatch,
+        approved_request,
+        auto_approves,
+        download_authorization,
+        request_approved,
+    )
+    from app.importing.hold_reasons import quiet_operation
+
+    previous = await db.scalar(
+        select(Operation).where(Operation.owner_id == owner.id, Operation.idempotency_key == key)
+    )
+    if previous:
+        return previous
+    options = acquisition.RequestOptions.model_validate(intent.specification)
+    command = {"work_id": str(intent.work_id), "specification": options.model_dump(mode="json")}
+    # D8 option 2 (2026-12-14): an approver's approval lets the owner's own request
+    # download unattended, as its owner, even when the owner cannot auto-download.
+    by_approval = not auto_approves(owner, options) and await request_approved(db, intent)
+    token = approval_dispatch.set(False)
+    grant = download_authorization.set(options)
+    approval = approved_request.set(by_approval)
+    try:
+        automatic_routes.permitted(owner)
+        await acquisition.evaluate(db, owner, intent)
+        await db.flush()
+        targets = list(
+            await db.scalars(
+                select(AcquisitionTarget)
+                .where(AcquisitionTarget.intent_id == intent.id)
+                .order_by(AcquisitionTarget.slot)
+            )
+        )
+        pending, held = await _search_targets(db, targets)
+        await _uncovered(db, intent, pending, held)
+        if not pending:
+            return None
+        work = await canonical_work(db, intent.work_id)
+        day, _, coming = release_facts(work.metadata_fields)
+        if not search_allowed(day, datetime.now(UTC).date(), coming_soon=coming):
+            return None
+        payload = {
+            "command": command,
+            "intent_id": str(intent.id),
+            "slots": {},
+            # Several re-searches start in one run and share the background worker.
+            "expires_at": (datetime.now(UTC) + timedelta(minutes=60)).isoformat(),
+            "research": True,
+            **({"approved_request": True} if by_approval else {}),
+        }
+        operation = Operation(
+            owner_id=owner.id,
+            kind=KIND,
+            idempotency_key=key,
+            status="queued",
+            payload=deepcopy(payload),
+            message="Searching again",
+        )
+        db.add(operation)
+        await db.flush()
+        await quiet_operation(db, operation.id)
+        return await start_search(db, owner, operation, intent, pending, held, payload)
+    finally:
+        approved_request.reset(approval)
+        download_authorization.reset(grant)
+        approval_dispatch.reset(token)
+
+
 async def resume_search(db, user, operation):
     """Start the search that was parked until the release day, on the same request."""
     from app.domain.permissions import approval_dispatch, download_authorization
@@ -248,6 +349,7 @@ async def resume_search(db, user, operation):
         )
     )
     pending, held = await _search_targets(db, targets)
+    await _uncovered(db, intent, pending, held)
     payload.pop("waiting_for_release", None)
     # The parked request was created before release day. The quick-add window starts now.
     payload["expires_at"] = (datetime.now(UTC) + timedelta(minutes=20)).isoformat()
@@ -282,13 +384,29 @@ async def run(identifier):
         ):
             return
         payload = deepcopy(operation.payload)
-        from app.domain.permissions import approval_dispatch, download_authorization
+        from app.domain.permissions import (
+            approval_dispatch,
+            approved_request,
+            download_authorization,
+            request_approved,
+        )
 
         grant_spec = acquisition.RequestOptions.model_validate(payload["command"]["specification"])
         token = approval_dispatch.set(bool(payload.get("approval_dispatch")))
         grant = download_authorization.set(grant_spec)
+        approval = approved_request.set(False)
         try:
             user = await db.get(User, operation.owner_id)
+            if payload.get("approved_request"):
+                # Checked again on every run: a withdrawn or declined approval stops it.
+                requested = await db.get(AcquisitionIntent, UUID(payload["intent_id"]))
+                approved_request.set(
+                    bool(
+                        requested
+                        and requested.owner_id == operation.owner_id
+                        and await request_approved(db, requested)
+                    )
+                )
             automatic_routes.permitted(user)
             if datetime.fromisoformat(payload["expires_at"]) <= datetime.now(UTC):
                 raise HTTPException(409, "Quick add timed out; check Downloads before retrying")
@@ -328,6 +446,10 @@ async def run(identifier):
                                     ),
                                     f"quick-select:{operation.id}:{slot}:{source_key}",
                                 )
+                                if payload.get("research"):
+                                    from app.importing.hold_reasons import quiet_operation
+
+                                    await quiet_operation(db, child.id)
                             progress["operation_id"] = str(child.id)
                             progress["message"] = child.message
                             if child.status in automatic_selection.TERMINAL:
@@ -372,7 +494,7 @@ async def run(identifier):
                                             tried, None if tried else child.message
                                         )
                     except automatic_selection.AlreadyAvailable:
-                        progress.update(done=True, message="Already in your library")
+                        progress.update(done=True, message=status_name("library"))
                     except HTTPException as error:
                         progress.update(done=True, failed=True, message=str(error.detail))
                 if source_strategy.ready_for_next_source(payload["slots"]):
@@ -450,6 +572,7 @@ async def run(identifier):
         except HTTPException as error:
             operation.status, operation.message = "held", str(error.detail)
         finally:
+            approved_request.reset(approval)
             download_authorization.reset(grant)
             approval_dispatch.reset(token)
         operation.payload = payload

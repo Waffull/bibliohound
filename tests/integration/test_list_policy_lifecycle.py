@@ -110,7 +110,7 @@ async def test_no_release_schedules_bounded_research_without_resetting_on_ticks(
         assert book.state == "wanted"
         assert book.next_check_at > datetime.now(UTC) + timedelta(hours=5)
     await tick(database, saved, force_books=True)
-    assert len(calls) == 1
+    assert len(calls) == 2  # T35: one search, two passes (title + last name, title alone)
     now = datetime.now(UTC)
     assert list_automation.retry_at(1, now) == now + timedelta(hours=6)
     assert list_automation.retry_at(8, now) == now + timedelta(days=1)
@@ -374,5 +374,5 @@ async def test_changed_policy_does_not_hide_a_held_previous_generation_transfer(
     await tick(database, changed, worker=False, force_books=True)
     async with database() as db:
         book = await db.scalar(select(ListAcquisitionBook))
-        assert book.state == "held" and "Activity" in book.message
+        assert book.state == "held" and "Stuck" in book.message
     assert f["source"]["qbit"].calls.count("submit") == 0

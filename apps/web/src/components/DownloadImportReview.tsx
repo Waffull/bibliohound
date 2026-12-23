@@ -11,6 +11,7 @@ import { ContextLink } from "./NavigationContinuity";
 import { transferSize } from "../pages/DownloadConstraints";
 import BookCover from "./BookCover";
 import BookDialog from "./BookDialog";
+import { problemNames, requestNames, stepNames } from "../statusNames";
 
 type Inspection = components["schemas"]["InspectionView"];
 
@@ -113,10 +114,10 @@ export default function DownloadImportReview({
             <LoaderCircle size={16} className="spin" />
           )}
           {done
-            ? "In library"
+            ? requestNames.library
             : blocked
-              ? "Needs attention"
-              : "Adding to library"}
+              ? requestNames.review
+              : stepNames.importing}
         </span>
         <span className="muted">
           Download complete
@@ -143,7 +144,7 @@ export default function DownloadImportReview({
         <div className="download-attention" role="status">
           <h3>
             {inspection.state === "failed"
-              ? "We couldn’t read this download"
+              ? "This download could not be read"
               : "Adding your book to the library"}
           </h3>
           <p>
@@ -174,7 +175,9 @@ export default function DownloadImportReview({
               Review next download →
             </Link>
           ) : (
-            <Link to="/requests?status=review">Return to download review</Link>
+            <Link to="/requests?status=review">
+              Return to {requestNames.review}
+            </Link>
           )}
           {queue.isFetching && <p role="status">Checking remaining reviews…</p>}
           <Notice error={queue.error} />
@@ -221,7 +224,7 @@ export default function DownloadImportReview({
                   )
                     ? file.state === "inspected"
                       ? "Readable · completeness still requires verification"
-                      : "Needs attention"
+                      : problemNames.file
                     : "Extra file"}
                 </small>
                 {file.reason && (

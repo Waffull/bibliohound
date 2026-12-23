@@ -71,9 +71,10 @@ export function SlskdConnectionForm({
       <p>
         <SettingHelp label="Soulseek connection">
           slskd is both the search source and the downloader. Soulseek login
-          stays in slskd. Dewarr uses a read-write API key, reads the download
-          folder, and checks whether Dewarr can access the same path. If the
-          paths differ, configure the folder mapping under Download clients.
+          stays in slskd. BiblioHound uses a read-write API key, reads the
+          download folder, and checks whether BiblioHound can access the same
+          path. If the paths differ, configure the folder mapping under Download
+          clients.
         </SettingHelp>
       </p>
       <label>
@@ -162,7 +163,7 @@ export function SlskdConnectionForm({
           <p>
             {value.mapped
               ? "Folder mapping configured. Library setup verifies file access before importing."
-              : "Folder setup is still needed. Mount this folder at the same path in Dewarr, or choose its corresponding local folder in Download clients."}
+              : "Folder setup is still needed. Mount this folder at the same path in BiblioHound, or choose its corresponding local folder in Download clients."}
           </p>
           <Link to="/settings#downloaders" onClick={onConfigureFolder}>
             Configure download folder

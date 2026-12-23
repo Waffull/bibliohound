@@ -134,7 +134,22 @@ def test_distinct_versions_with_same_label_get_stable_collision_suffix():
     b = plan_import([second, first], NamingProfile())
     assert a == b and a.expected_items == 2
     assert a.items[0].folder != a.items[1].folder
-    assert second.version_id.hex in a.items[1].folder
+    # T42: a numbered name, never an internal id.
+    assert a.items[1].folder == a.items[0].folder + " (2)"
+    assert second.version_id.hex not in a.items[1].folder
+
+
+def test_numbered_folder_skips_taken_and_existing_names():
+    from app.importing.naming import collision_key, numbered_folder
+
+    taken = {collision_key("ebooks/Agatha Christie/And Then There Were None (2)")}
+    on_disk = {"ebooks/Agatha Christie/And Then There Were None (3)"}
+    assert (
+        numbered_folder(
+            "ebooks/Agatha Christie/And Then There Were None", taken, on_disk.__contains__
+        )
+        == "ebooks/Agatha Christie/And Then There Were None (4)"
+    )
 
 
 def test_ambiguous_children_do_not_block_valid_pack_siblings():

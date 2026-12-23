@@ -89,9 +89,12 @@ class Hardcover:
         return await detail(self.query, external_id, page)
 
     async def title_search(self, title):
-        from app.adapters.hardcover_identifiers import title_search
+        """Books whose title starts with ``title``. T37: Hardcover refuses ``_ilike`` with
+        HTTP 403 ("ilike and related operations are not permitted"; its API docs), the
+        intermittent 403s; use its documented search and filter here."""
+        from app.adapters.hardcover_identifiers import title_prefix_page
 
-        return await title_search(self.query, title)
+        return title_prefix_page(await self.search(title, 1), title)
 
     async def identifier_search(self, identifiers):
         from app.adapters.hardcover_identifiers import search
@@ -154,7 +157,7 @@ class Hardcover:
             elif codes & {"validation-failed", "validation-error"}:
                 message = (
                     "Hardcover's API schema does not support this query. "
-                    "Check for a Dewarr update with compatible Hardcover queries."
+                    "Check for a BiblioHound update with compatible Hardcover queries."
                 )
             else:
                 message = "Hardcover returned an unsuccessful query response. Try again later."

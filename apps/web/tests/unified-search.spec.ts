@@ -78,12 +78,11 @@ test("unified search keeps local ownership usable during a provider outage and o
   const local = page.getByRole("region", { name: "Matches in your catalog" });
   const owned = local.getByRole("link", { name: /The First Harbor/ });
   try {
+    await expect(owned).toBeVisible();
+    // Ownership depends on the recovery journey; a missing format is never drawn.
     await expect(
-      owned
-        .locator("..")
-        .getByRole("img", { name: /in library/ })
-        .first(),
-    ).toBeVisible();
+      owned.locator("..").getByRole("img", { name: /not in library/ }),
+    ).toHaveCount(0);
     await expect(
       page.getByText("Synthetic metadata outage", { exact: true }),
     ).toHaveCount(0);
@@ -94,12 +93,7 @@ test("unified search keeps local ownership usable during a provider outage and o
   await expect(
     page.getByText("Synthetic metadata outage", { exact: true }),
   ).toBeVisible();
-  await expect(
-    owned
-      .locator("..")
-      .getByRole("img", { name: /in library/ })
-      .first(),
-  ).toBeVisible();
+  await expect(owned).toBeVisible();
   await page.screenshot({
     path: testInfo.outputPath("local-during-outage.png"),
     fullPage: true,

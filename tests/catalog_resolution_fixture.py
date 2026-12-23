@@ -11,7 +11,14 @@ from app.importing import catalog_resolution
 
 @pytest.fixture
 def resolution_provider(monkeypatch):
-    state = {"calls": [], "pages": 2, "medium": "ebook", "fault": None, "hook": None}
+    state = {
+        "calls": [],
+        "pages": 2,
+        "medium": "ebook",
+        "fault": None,
+        "hook": None,
+        "title": "First Harbor",
+    }
 
     async def respond(request):
         state["calls"].append((request.url.path, request.headers.get("authorization")))
@@ -24,7 +31,7 @@ def resolution_provider(monkeypatch):
                 headers={"Retry-After": "3600"},
                 json={"error": "private-provider-response"},
             )
-        title = "Wrong title" if state["fault"] == "title" else "First Harbor"
+        title = "Wrong title" if state["fault"] == "title" else state["title"]
         if request.url.path == "/v1/graphql":
             body = json.loads(request.content)
             query = body["query"]
@@ -41,7 +48,7 @@ def resolution_provider(monkeypatch):
                                         {
                                             "document": {
                                                 "id": 42,
-                                                "title": "First Harbor",
+                                                "title": state["title"],
                                                 "author_names": ["Alex Morgan"],
                                             }
                                         }
@@ -65,7 +72,7 @@ def resolution_provider(monkeypatch):
                 {
                     "id": offset + index + 1,
                     "book_id": 42,
-                    "title": "First Harbor",
+                    "title": state["title"],
                     "reading_format": {
                         "format": "Audio" if state["medium"] == "audio" else "Ebook"
                     },
@@ -97,7 +104,7 @@ def resolution_provider(monkeypatch):
                     "docs": [
                         {
                             "key": "/works/OL1W",
-                            "title": "First Harbor",
+                            "title": state["title"],
                             "author_name": ["Alex Morgan"],
                         }
                     ],
@@ -121,7 +128,7 @@ def resolution_provider(monkeypatch):
                     "entries": [
                         {
                             "key": "/books/OL1M",
-                            "title": "First Harbor",
+                            "title": state["title"],
                             "physical_format": "ebook",
                             "languages": [{"key": "/languages/eng"}],
                             "isbn_13": ["9781234567897"],

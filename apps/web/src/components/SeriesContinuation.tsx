@@ -9,6 +9,7 @@ import { BookOpen, Check, Headphones } from "lucide-react";
 import { api, result } from "../api/client";
 import type { components } from "../api/schema";
 import { Loading, Notice } from "../components";
+import { requestNames } from "../statusNames";
 
 type Medium = "any" | "ebook" | "audio";
 type SeriesGap = components["schemas"]["SeriesGap"];
@@ -44,7 +45,7 @@ function emptyCopy(shelf: SeriesGapShelf, medium: Medium) {
   return {
     title: `No missing ${mediumLabel[medium]} yet.`,
     detail:
-      "Dewarr is checking series linked to books you own. Missing books appear here after each catalog loads.",
+      "BiblioHound is checking series linked to books you own. Missing books appear here after each catalog loads.",
     to: "/settings#catalog",
     label: "Manage series suggestions →",
   };
@@ -249,7 +250,7 @@ function SeriesCard({
               <div className="series-gap-book-detail">
                 <span className="series-gap-note">
                   {position !== null ? `Book ${position}` : "Order unknown"}
-                  {ambiguous_position && " · Order needs review"}
+                  {ambiguous_position && " · Check the order"}
                   {unseen && " · New"}
                 </span>
                 <h4>{work.title}</h4>
@@ -259,7 +260,8 @@ function SeriesCard({
                 <div className="media-badges">
                   {work.availability.owned && (
                     <span>
-                      <Check size={12} aria-hidden="true" /> In library
+                      <Check size={12} aria-hidden="true" />{" "}
+                      {requestNames.library}
                     </span>
                   )}
                   {work.availability.ebook && (

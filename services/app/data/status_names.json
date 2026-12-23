@@ -1,0 +1,98 @@
+{
+  "about": "The one list of status names. The left menu, page tabs, card chips, details, messages, notifications and the replay all read their status names from here. Change a name here and it changes everywhere. 'former' holds names that must not come back.",
+  "requests": {
+    "active": "Active",
+    "pending": "Pending",
+    "waiting": "Waiting for release",
+    "stuck": "Stuck",
+    "review": "Download review",
+    "downloading": "Downloading",
+    "library": "In library",
+    "declined": "Declined",
+    "withdrawn": "Withdrawn"
+  },
+  "steps": {
+    "wanted": "Wanted",
+    "request-queued": "Request queued",
+    "searching": "Searching sources",
+    "preparing": "Preparing download",
+    "not-started": "Download not started",
+    "queued": "Queued",
+    "importing": "Importing",
+    "check-inventory": "Check inventory"
+  },
+  "review": {
+    "all": "All",
+    "needs-matching": "Needs matching",
+    "read-issue": "Couldn't read fully",
+    "details": "Missing details"
+  },
+  "books": {
+    "not-in-library": "Not in library",
+    "release-day": "Waiting for release day",
+    "missing": "Missing",
+    "requested": "Already requested",
+    "matched": "Matched"
+  },
+  "copies": {
+    "available": "Available",
+    "last-known": "Last known",
+    "verify": "Needs verification",
+    "checking": "Checking"
+  },
+  "downloads": {
+    "downloaded": "Downloaded",
+    "cancelled": "Download cancelled"
+  },
+  "imports": {
+    "awaiting-library": "Waiting for the library",
+    "awaiting-bookdrop": "Awaiting Bookdrop review",
+    "bookdrop-link": "Bookdrop handoff not linked",
+    "rejected": "Rejected"
+  },
+  "problems": {
+    "connection": "Connection problem",
+    "update-failed": "Update failed",
+    "combine-failed": "Combining failed",
+    "file": "File problem",
+    "failed": "Failed",
+    "updates-paused": "Updates paused",
+    "paused": "Paused"
+  },
+  "former": {
+    "Needs attention": "Stuck",
+    "Need attention": "Stuck",
+    "Needs review": "Download review",
+    "Source needs review": "Download review",
+    "Files need review": "Download review",
+    "Downloads need review": "Download review",
+    "Download needs review": "Download review",
+    "Held for review": "Download review",
+    "Download needs attention": "Stuck",
+    "Request needs attention": "Stuck",
+    "Downloads are held": "Stuck",
+    "Download is held": "Stuck",
+    "On hold": "Stuck",
+    "Waiting for approval": "Pending",
+    "Request needs approval": "Pending",
+    "Acquisition pending": "Downloading",
+    "Waiting for source": "Waiting for release",
+    "Waiting for ebook release": "Waiting for release",
+    "Waiting for audiobook release": "Waiting for release",
+    "Request still waiting": "Waiting for release",
+    "In your library": "In library",
+    "Already in library": "In library",
+    "Already in your library": "In library",
+    "Already available": "In library",
+    "Available in your library": "In library",
+    "Confirmed in your library": "In library",
+    "Verified in library": "In library",
+    "Not in your library": "Not in library",
+    "Not confirmed in library": "Not in library",
+    "Not owned": "Not in library",
+    "Cancelled": "Withdrawn",
+    "Couldn't read": "Couldn't read fully",
+    "Couldn't read files": "Couldn't read fully",
+    "Files not read": "Couldn't read fully"
+  }
+}
